@@ -673,6 +673,9 @@ struct StreamGuard {
     inner: Arc<Inner>,
     hash: String,
     file: usize,
+    id: u64,
+    /// Cancelled when a newer request pushes this stream out (see [crate::MAX_STREAMS_PER_TORRENT]).
+    pushed_out: tokio_util::sync::CancellationToken,
 }
 
 impl StreamGuard {
@@ -680,13 +683,27 @@ impl StreamGuard {
         *lk(&inner.open).entry(hash.to_string()).or_insert(0) += 1;
         inner.touch_activity();
         trace(&format!("stream open {hash} file {file} {}", range.as_deref().unwrap_or("no range")));
-        StreamGuard { inner, hash: hash.to_string(), file }
+        let id = inner.next_stream.fetch_add(1, Ordering::SeqCst);
+        let pushed_out = tokio_util::sync::CancellationToken::new();
+        {
+            // the oldest streams of this torrent beyond the limit are over: their player gave up on them
+            let mut tokens = lk(&inner.stream_tokens);
+            let mine: Vec<usize> = tokens.iter().enumerate().filter(|(_, t)| t.1 == hash).map(|(n, _)| n).collect();
+            let surplus = (mine.len() + 1).saturating_sub(crate::MAX_STREAMS_PER_TORRENT);
+            for n in mine.into_iter().take(surplus) {
+                trace(&format!("stream {} of {hash} pushed out by a newer request", tokens[n].0));
+                tokens[n].2.cancel();
+            }
+            tokens.push((id, hash.to_string(), pushed_out.clone()));
+        }
+        StreamGuard { inner, hash: hash.to_string(), file, id, pushed_out }
     }
 }
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
         trace(&format!("stream closed {} file {}", self.hash, self.file));
+        lk(&self.inner.stream_tokens).retain(|t| t.0 != self.id);
         {
             let mut open = lk(&self.inner.open);
             if let Some(n) = open.get_mut(&self.hash) {
@@ -883,6 +900,7 @@ async fn pumped(i: Arc<Inner>, hash: String, engine: Arc<Engine>, id: usize, fil
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let mut reader = Some(Reader::start(engine, body));
+    let pushed_out = guard.pushed_out.clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::spawn(async move {
         let _guard = guard;
@@ -892,6 +910,7 @@ async fn pumped(i: Arc<Inner>, hash: String, engine: Arc<Engine>, id: usize, fil
         'read: while sent < count {
             let lost = tokio::select! {
                 _ = tx.closed() => break 'read,
+                _ = pushed_out.cancelled() => break 'read,
                 // the app closed its player: this stream is over even if the connection is still open
                 _ = closed.changed() => break 'read,
                 changed = epoch.changed() => {

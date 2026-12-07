@@ -60,6 +60,11 @@ impl Default for Options {
     }
 }
 
+/// The most streams one torrent keeps open for its players. A player that gives up on a request
+/// often leaves it open, parked on a part nobody reads any more; each one holds one of the engine's
+/// places (only eight) and a window of pieces to fetch. A newer request ends the oldest beyond this.
+pub const MAX_STREAMS_PER_TORRENT: usize = 5;
+
 /// How long the engine keeps running after the last video was closed, so the next episode starts warm.
 pub const ENGINE_GRACE: Duration = Duration::from_secs(15);
 
@@ -157,6 +162,9 @@ pub(crate) struct Inner {
     /// Held while a change of the network state is being applied, so a request does not look at the
     /// engine halfway through its stopping or coming back.
     pub restoring: Mutex<()>,
+    /// Each open stream's number, torrent and way to be ended, oldest first.
+    pub stream_tokens: Mutex<Vec<(u64, String, CancellationToken)>>,
+    pub next_stream: std::sync::atomic::AtomicU64,
 }
 
 static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -448,6 +456,8 @@ impl Service {
             closed: tokio::sync::watch::channel(0).0,
             close_count: std::sync::atomic::AtomicU64::new(0),
             restoring: Mutex::new(()),
+            stream_tokens: Mutex::new(Vec::new()),
+            next_stream: std::sync::atomic::AtomicU64::new(0),
             opts,
         });
         let app = routes::router(inner.clone());

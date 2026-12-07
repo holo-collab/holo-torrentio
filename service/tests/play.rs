@@ -942,3 +942,27 @@ fn a_slow_player_with_reads_in_flight_leaves_and_the_engine_goes_quiet_without_c
     eprintln!("MEASURE slow player, connections dropped only: {took:?}");
     assert!(took < Duration::from_secs(6), "{took:?}");
 }
+
+#[test]
+fn a_new_request_is_served_even_when_a_player_left_many_old_ones_open() {
+    let t = tmp();
+    let seeder = seed(t.path(), "stale", &[("a.mkv", 30_000_000)], 29);
+    seeder.engine.set_limits(0, 300_000);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![seeder.addr], ..options() });
+    let hash = hash_of(&seeder);
+    let (_, v) = api.resolve(&hash, 0);
+    let url = v["url"].as_str().unwrap().to_string();
+    // a player that gave up on its requests without closing them: eight, each parked on a far part nobody reads
+    let stale: Vec<reqwest::Response> = (0..8).map(|n| api.open(&url, Some(&format!("bytes={}-", 10_000_000 + n * 1_500_000)))).collect();
+    wait_until(10, "the old streams open", || svc.open_streams() >= 5);
+    // the request it needs now: the start of the file
+    let t0 = Instant::now();
+    let mut resp = api.open(&url, Some("bytes=0-"));
+    let status = resp.status().as_u16();
+    let first = next_chunk(&api, &mut resp, Duration::from_secs(10));
+    eprintln!("MEASURE new request with eight old ones open: status {status}, first bytes after {:?}", t0.elapsed());
+    assert_eq!(status, 206);
+    assert!(first.is_some() && t0.elapsed() < Duration::from_secs(5), "the request the player needs now waited {:?}", t0.elapsed());
+    drop(stale);
+    svc.stop();
+}
