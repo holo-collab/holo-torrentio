@@ -23,4 +23,4 @@ Needs Rust (edition 2024).
 
 ## Licence
 
-MIT, see `LICENSE`.
+MIT, see `LICENSE`. `vendor/librqbit` is a copy of the librqbit 9.1.0 library under its own licence (see `vendor/librqbit/LICENSE`) with one change.

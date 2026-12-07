@@ -603,22 +603,31 @@ fn stats_for(i: &Inner, hash: &str) -> Value {
             _ => 0,
         }
     };
-    let stage = if play.file.is_none() {
-        STAGE_LIST
-    } else if size > 0 && have >= size {
-        "done"
-    } else if have > 0 {
-        "receiving"
-    } else if st.peers > 0 {
-        "connecting"
-    } else {
-        "finding sharers"
-    };
+    let stage = stage_word(play.file.is_some(), have, size, st.peers as u64, st.down_bps, since);
     json!({
         "state": state, "stage": stage, "down_bps": st.down_bps, "up_bps": st.up_bps, "sharers": st.peers,
         "have_bytes": have, "file_bytes": size, "waited_ms": waited, "since_last_byte_ms": since, "error": "",
     })
 }
+
+/// The `stage` word. "receiving" needs bytes arriving now (or just now): a file kept from an
+/// earlier run, with nobody sending, is not receiving.
+fn stage_word(file_chosen: bool, have: u64, size: u64, sharers: u64, down_bps: u64, since_last_byte_ms: u64) -> &'static str {
+    if !file_chosen {
+        STAGE_LIST
+    } else if size > 0 && have >= size {
+        "done"
+    } else if have > 0 && (down_bps > 0 || since_last_byte_ms < RECEIVING_GRACE_MS) {
+        "receiving"
+    } else if sharers > 0 {
+        "connecting"
+    } else {
+        "finding sharers"
+    }
+}
+
+/// How long after the last byte the stage still says "receiving" with no speed showing.
+const RECEIVING_GRACE_MS: u64 = 5_000;
 
 /// Keeps count of a torrent's open streams while alive; the count is what "playing" means.
 struct StreamGuard {
@@ -777,6 +786,24 @@ mod tests {
 
     fn play(ms: u64) -> Play {
         Play { started: Instant::now() - Duration::from_millis(1000 - ms), file: None, served: Vec::new(), ready_ms: None, error: None, last_have: 0, last_byte: Instant::now() }
+    }
+
+    #[test]
+    fn the_stage_word_follows_what_is_arriving() {
+        // (file chosen, have, size, sharers, down bps, ms since last byte, word)
+        let cases: [(bool, u64, u64, u64, u64, u64, &str); 8] = [
+            (false, 0, 0, 0, 0, 0, "getting file list"),
+            (true, 0, 100, 0, 0, 0, "finding sharers"),
+            (true, 0, 100, 3, 0, 0, "connecting"),
+            (true, 10, 100, 3, 500, 0, "receiving"),
+            (true, 10, 100, 3, 0, 1_000, "receiving"),
+            (true, 10, 100, 0, 0, 60_000, "finding sharers"),
+            (true, 10, 100, 2, 0, 60_000, "connecting"),
+            (true, 100, 100, 0, 0, 0, "done"),
+        ];
+        for (chosen, have, size, sharers, bps, since, want) in cases {
+            assert_eq!(stage_word(chosen, have, size, sharers, bps, since), want, "{have}/{size}, {sharers} sharers, {bps} bps, {since} ms");
+        }
     }
 
     #[test]

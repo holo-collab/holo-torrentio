@@ -9,7 +9,7 @@ publish = false
 name = "holo_torrentio_engine"
 
 [dependencies]
-librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+librqbit = { version = "=9.1.0", path = "../vendor/librqbit", default-features = false, features = ["rust-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

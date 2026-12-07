@@ -1,3 +1,4 @@
+// changed from upstream 9.1.0: a quick peer takes over one of a stream's next pieces from a slow peer (marked "Local change" below).
 //! Coordinates piece download state by wrapping ChunkTracker with inflight piece tracking.
 //!
 //! This module provides the [`PieceTracker`] type which encapsulates the relationship between
@@ -198,8 +199,8 @@ impl PieceTracker {
         AcquireResult::Reserved(piece)
     }
 
-    /// Local change: takes over the longest-held of [near] (pieces a stream waits on) from
-    /// another peer when it has been held longer than the floor, and, once this peer has an
+    /// Local change: takes over the first of [near] (pieces a stream waits on, soonest needed first)
+    /// that another peer has held longer than the floor, and, once this peer has an
     /// average, longer than three of this peer's own piece times.
     fn try_steal_for_stream<I, P, S>(
         &mut self,
@@ -220,8 +221,7 @@ impl PieceTracker {
             .filter(|(_, info)| info.peer != req.peer)
             .filter(|(p, _)| (req.peer_has_piece)(*p))
             .map(|(p, info)| (p, info.peer, info.started.elapsed()))
-            .filter(|(_, _, elapsed)| *elapsed >= after)
-            .max_by_key(|(_, _, elapsed)| *elapsed)?;
+            .find(|(_, _, elapsed)| *elapsed >= after)?;
         if !(req.can_steal)(piece) {
             return None;
         }
@@ -860,13 +860,30 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_stream_piece_is_taken_from_a_slow_peer_after_the_floor() {
-        // Local change: a piece the stream waits on moves to a peer that has it once the
-        // floor has passed; before that it stays.
-        let chunks = make_test_chunk_tracker(8);
-        let mut tracker = PieceTracker::new(chunks);
-        tracker.stream_steal_floor = Duration::from_millis(30);
+    /// Peer 1 holds one piece (the stream's first); peer 2 has every piece and asks, with the
+    /// given average piece time. With every piece available to peer 2, the library's own rules
+    /// would hand it a fresh piece: only the local take-over can answer `Stolen` here.
+    fn ask_for_held_piece(
+        tracker: &mut PieceTracker,
+        held: ValidPieceIndex,
+        avg: Duration,
+    ) -> AcquireResult {
+        let file_infos = make_test_file_infos(8);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(avg),
+            priority_pieces: vec![held].into_iter(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        })
+    }
+
+    fn tracker_where_peer_1_holds_a_piece(floor: Duration) -> (PieceTracker, ValidPieceIndex) {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(8));
+        tracker.stream_steal_floor = floor;
         let file_infos = make_test_file_infos(8);
         let file_priorities = make_default_file_priorities(&file_infos);
         let first = tracker.acquire_piece(AcquireRequest {
@@ -879,22 +896,24 @@ mod tests {
             can_steal: |_| true,
         });
         let AcquireResult::Reserved(held) = first else { panic!("Expected Reserved") };
-        let wanted = |_: ()| vec![held].into_iter();
-        let ask = |tracker: &mut PieceTracker| {
-            tracker.acquire_piece(AcquireRequest {
-                peer: peer(2),
-                peer_avg_time: Some(Duration::from_millis(5)),
-                priority_pieces: wanted(()),
-                file_priorities: &file_priorities,
-                file_infos: &file_infos,
-                peer_has_piece: |p| p == held,
-                can_steal: |_| true,
-            })
-        };
-        // too soon: nothing to take (the piece is not queued, only held)
-        assert!(matches!(ask(&mut tracker), AcquireResult::NoneAvailable));
+        (tracker, held)
+    }
+
+    #[test]
+    fn test_stream_piece_is_taken_from_a_slow_peer_after_the_floor() {
+        // Local change. Peer 2 has every piece, so the library's own steal rules (10x and 3x
+        // its average of 5 ms, i.e. 50 ms and 15 ms, with a fresh piece to reserve in between)
+        // give it a fresh piece. The take-over alone moves the held piece, after the floor (30 ms).
+        let (mut tracker, held) = tracker_where_peer_1_holds_a_piece(Duration::from_millis(30));
+        let avg = Duration::from_millis(5);
+        // too soon: peer 2 gets some other piece, the held one stays
+        match ask_for_held_piece(&mut tracker, held, avg) {
+            AcquireResult::Reserved(other) => assert_ne!(other, held),
+            other => panic!("Expected a fresh piece, got {:?}", other),
+        }
+        assert_eq!(tracker.get_inflight(held).unwrap().peer, peer(1));
         std::thread::sleep(Duration::from_millis(40));
-        match ask(&mut tracker) {
+        match ask_for_held_piece(&mut tracker, held, avg) {
             AcquireResult::Stolen { piece, from_peer } => {
                 assert_eq!(piece, held);
                 assert_eq!(from_peer, peer(1));
@@ -902,5 +921,69 @@ mod tests {
             }
             other => panic!("Expected Stolen, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_stream_take_over_waits_for_three_of_the_thiefs_own_piece_times() {
+        // The floor (10 ms) has passed (40 ms held), but the thief's own piece time is 20 ms:
+        // three of them (60 ms) have not, so the piece stays where it is.
+        let (mut tracker, held) = tracker_where_peer_1_holds_a_piece(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(40));
+        match ask_for_held_piece(&mut tracker, held, Duration::from_millis(20)) {
+            AcquireResult::Reserved(other) => assert_ne!(other, held),
+            other => panic!("Expected a fresh piece, got {:?}", other),
+        }
+        assert_eq!(tracker.get_inflight(held).unwrap().peer, peer(1));
+    }
+
+    #[test]
+    fn test_stream_take_over_needs_a_peer_that_has_finished_a_piece() {
+        let (mut tracker, held) = tracker_where_peer_1_holds_a_piece(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(20));
+        let file_infos = make_test_file_infos(8);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        let r = tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: None,
+            priority_pieces: vec![held].into_iter(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        });
+        assert!(matches!(r, AcquireResult::Reserved(p) if p != held), "{:?}", r);
+    }
+
+    #[test]
+    fn test_stream_take_over_takes_the_piece_needed_first_not_the_longest_held() {
+        let (mut tracker, held_first) = tracker_where_peer_1_holds_a_piece(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(15));
+        let file_infos = make_test_file_infos(8);
+        let file_priorities = make_default_file_priorities(&file_infos);
+        // peer 1 takes a second piece, held for a shorter time
+        let AcquireResult::Reserved(held_second) = tracker.acquire_piece(AcquireRequest {
+            peer: peer(1),
+            peer_avg_time: None,
+            priority_pieces: std::iter::empty(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        }) else {
+            panic!("Expected Reserved")
+        };
+        assert_ne!(held_first, held_second);
+        std::thread::sleep(Duration::from_millis(15));
+        // the player needs the second piece first
+        let r = tracker.acquire_piece(AcquireRequest {
+            peer: peer(2),
+            peer_avg_time: Some(Duration::from_millis(1)),
+            priority_pieces: vec![held_second, held_first].into_iter(),
+            file_priorities: &file_priorities,
+            file_infos: &file_infos,
+            peer_has_piece: |_| true,
+            can_steal: |_| true,
+        });
+        assert!(matches!(r, AcquireResult::Stolen { piece, .. } if piece == held_second), "{:?}", r);
     }
 }
