@@ -102,8 +102,39 @@ pub const GAVE_UP: &str = "gave up waiting for the torrent's details";
 /// How long choosing files waits for a new torrent's check of the disk.
 const INIT_WAIT: Duration = Duration::from_secs(120);
 
-/// How many people one torrent connects to (or tries to) at the same time.
+/// The most people one torrent connects to (or tries to) at the same time.
 const PEER_LIMIT: usize = 512;
+
+/// The same on Android, where the add-on lives inside the app and shares its limit on open files.
+const PEER_LIMIT_ANDROID: usize = 200;
+
+/// Never fewer than this, however low the limit on open files is.
+const PEER_LIMIT_FLOOR: usize = 32;
+
+/// What the library tries at once when the limit on open files is not known.
+const PEER_LIMIT_UNKNOWN: usize = 128;
+
+/// Files and sockets kept back for everything else the process opens (the interface, the disk, a player's reads).
+const FILES_RESERVED: u64 = 256;
+
+/// How many connection tries one torrent may have at once, from how many files the process may
+/// open (`None` = not known). Every try holds a socket, and two titles can be live together, so
+/// each gets half of what is left after [FILES_RESERVED].
+pub fn connection_tries(open_files: Option<u64>, android: bool) -> usize {
+    let cap = if android { PEER_LIMIT_ANDROID } else { PEER_LIMIT };
+    let Some(files) = open_files else { return PEER_LIMIT_UNKNOWN.min(cap) };
+    let share = (files.saturating_sub(FILES_RESERVED) / 2).min(cap as u64) as usize;
+    share.max(PEER_LIMIT_FLOOR)
+}
+
+/// Raises the limit on open files as far as the system allows, and answers what it is now.
+fn open_file_limit() -> Option<u64> {
+    // Windows has no such limit on sockets
+    if cfg!(windows) {
+        return Some(u64::MAX);
+    }
+    librqbit::try_increase_nofile_limit().ok()
+}
 
 /// How long a try to connect to one person waits for an answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -144,7 +175,7 @@ impl Engine {
             // A tracker's list holds many addresses that never answer; each one holds a place until
             // its connect gives up. With the library's defaults (128 places, 10 s) the sharers that
             // do answer queue behind them for ten seconds.
-            peer_limit: Some(PEER_LIMIT),
+            peer_limit: Some(connection_tries(open_file_limit(), cfg!(target_os = "android"))),
             connect: Some(ConnectionOptions {
                 peer_opts: Some(PeerConnectionOptions { connect_timeout: Some(CONNECT_TIMEOUT), ..Default::default() }),
                 ..Default::default()
@@ -411,4 +442,39 @@ pub fn torrent_with_path(path: &[&str], len: u64) -> Vec<u8> {
     s(&mut b, &[0u8; 20]);
     b.extend_from_slice(b"ee");
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_tries_follow_what_the_process_may_open() {
+        // (open-file limit, android, expected)
+        let cases: [(Option<u64>, bool, usize); 10] = [
+            (Some(1_048_576), false, 512),
+            (Some(1_048_576), true, 200),
+            (Some(4096), false, 512),
+            (Some(1024), false, 384),
+            (Some(1024), true, 200),
+            (Some(512), false, 128),
+            (Some(256), false, 32),
+            (Some(0), true, 32),
+            (None, false, 128),
+            (None, true, 128),
+        ];
+        for (limit, android, want) in cases {
+            assert_eq!(connection_tries(limit, android), want, "limit {limit:?}, android {android}");
+        }
+    }
+
+    #[test]
+    fn connection_tries_never_leave_the_floor_or_the_cap() {
+        for limit in [0, 1, 255, 256, 300, 1000, 2000, 100_000, u64::MAX] {
+            for android in [false, true] {
+                let n = connection_tries(Some(limit), android);
+                assert!((PEER_LIMIT_FLOOR..=if android { PEER_LIMIT_ANDROID } else { PEER_LIMIT }).contains(&n), "{limit} {android} {n}");
+            }
+        }
+    }
 }

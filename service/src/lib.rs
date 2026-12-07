@@ -165,27 +165,42 @@ impl Inner {
         self.metered.load(Ordering::SeqCst) && !lk(&self.settings).mobile_data
     }
 
-    /// Pauses everything (remembering what ran) while blocked, resumes that when not. Blocking.
+    /// While blocked, stops the whole engine (peer finding and listening port included, not only
+    /// the torrents), remembering what was running. When not blocked, brings the engine back only if
+    /// something was running when the block began. Blocking.
     pub fn apply_block(&self) {
-        let Some(engine) = self.running_engine() else { return };
         if self.blocked() {
-            let mut paused = lk(&self.blocked_paused);
-            for s in engine.stats() {
-                if s.state != "paused" {
-                    if !paused.contains(&s.info_hash) {
+            // Taking the slot waits for an engine start in flight to finish first.
+            let Some(engine) = lk(&self.engine).take() else { return };
+            {
+                let mut paused = lk(&self.blocked_paused);
+                for s in engine.stats() {
+                    if s.state != "paused" && !paused.contains(&s.info_hash) {
                         paused.push(s.info_hash.clone());
                     }
-                    let _ = engine.pause(s.id);
                 }
             }
+            stop_engine(engine);
         } else {
             let hashes = std::mem::take(&mut *lk(&self.blocked_paused));
+            if hashes.is_empty() {
+                return;
+            }
+            let Ok(engine) = self.start_engine(&hashes) else {
+                // blocked again, or stopping: what was running stays remembered
+                lk(&self.blocked_paused).extend(hashes);
+                return;
+            };
             for s in engine.stats() {
                 if s.state == "paused" && hashes.contains(&s.info_hash) {
                     let _ = engine.resume(s.id);
                 }
             }
             self.touch_activity();
+            if self.blocked() {
+                // a block landed while resuming
+                self.apply_block();
+            }
         }
     }
 
@@ -195,12 +210,22 @@ impl Inner {
 
     /// The engine, started now if this is the first need. Blocking.
     pub fn engine(&self) -> anyhow::Result<Arc<Engine>> {
+        self.start_engine(&[])
+    }
+
+    /// Like [Inner::engine]; the torrents named in [keep_running] come back running, the rest paused.
+    fn start_engine(&self, keep_running: &[String]) -> anyhow::Result<Arc<Engine>> {
         let mut slot = lk(&self.engine);
         if let Some(e) = slot.as_ref() {
             return Ok(e.clone());
         }
         if self.down.load(Ordering::SeqCst) {
             anyhow::bail!("The add-on is stopping");
+        }
+        // Checked here, under the slot's lock, right before the start: a block that lands after
+        // the caller looked cannot be missed, because `apply_block` waits for this lock.
+        if self.blocked() {
+            anyhow::bail!("{BLOCKED}");
         }
         let mut cfg = Config::new(self.data.join("store"), self.data.join("state"));
         cfg.up_limit = lk(&self.settings).up_limit_bps;
@@ -212,7 +237,9 @@ impl Inner {
         trace("engine started");
         // torrents brought back from the last run wait until a version is asked for
         for s in e.stats() {
-            let _ = e.pause(s.id);
+            if !keep_running.contains(&s.info_hash) {
+                let _ = e.pause(s.id);
+            }
         }
         *slot = Some(e.clone());
         Ok(e)
@@ -236,17 +263,25 @@ impl Inner {
         }
         let engine = lk(&self.engine).take();
         if let Some(engine) = engine {
-            // The engine owns a runtime, which must not be dropped from inside another one.
-            let _ = std::thread::spawn(move || {
-                match Arc::try_unwrap(engine) {
-                    Ok(e) => e.stop(),
-                    // someone still holds it: stop the torrents; the last holder frees the rest
-                    Err(e) => e.halt(),
-                }
-            })
-            .join();
+            stop_engine(engine);
         }
     }
+}
+
+/// Text of the error `Inner::engine` gives while blocked.
+pub(crate) const BLOCKED: &str = "mobile data is not allowed";
+
+/// Stops an engine taken out of its slot. Blocking.
+fn stop_engine(engine: Arc<Engine>) {
+    // The engine owns a runtime, which must not be dropped from inside another one.
+    let _ = std::thread::spawn(move || {
+        match Arc::try_unwrap(engine) {
+            Ok(e) => e.stop(),
+            // someone still holds it: stop the torrents; the last holder frees the rest
+            Err(e) => e.halt(),
+        }
+    })
+    .join();
 }
 
 /// The running add-on.
@@ -400,5 +435,18 @@ mod tests {
         t.remember("h4", vec!["tracker:x".to_string()]);
         assert_eq!(t.get("h2"), vec!["tracker:2".to_string()]);
         assert_eq!(t.get("h4"), vec!["tracker:x".to_string()]);
+    }
+
+    #[test]
+    fn the_engine_will_not_start_while_blocked_however_late_the_block_arrives() {
+        // models the race: the caller saw "not blocked", then a metered /network call landed
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _) = Service::start_with(dir.path().to_path_buf(), Options { network: false, ..Options::default() }).unwrap();
+        svc.inner.metered.store(true, Ordering::SeqCst);
+        assert!(svc.inner.engine().is_err(), "a blocked add-on must not start the engine");
+        assert!(svc.engine().is_none());
+        svc.inner.metered.store(false, Ordering::SeqCst);
+        assert!(svc.inner.engine().is_ok());
+        svc.stop();
     }
 }

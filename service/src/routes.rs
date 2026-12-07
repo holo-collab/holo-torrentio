@@ -290,28 +290,13 @@ async fn network(State(i): S, body: Bytes) -> Response {
     if let Err(e) = blocking(move || inner.apply_block()).await {
         return e;
     }
-    // The app says this once at start: from here the people-finding network may begin, so a
-    // version picked a moment later does not wait for it.
-    warm_up(&i);
     ok(json!({ "metered": metered, "blocked": i.blocked() }))
 }
 
-/// Starts the torrent engine in the background (finding people takes a few seconds to get going),
-/// unless the connection is metered with mobile data off. Answers whether it was started.
-fn warm_up(i: &Arc<Inner>) -> bool {
-    if i.blocked() {
-        return false;
-    }
-    let inner = i.clone();
-    drop(tokio::task::spawn_blocking(move || {
-        let _ = inner.engine();
-    }));
-    true
-}
-
+/// Kept so a newer app can call it: it answers at once and starts nothing. The engine (and its
+/// peer-finding network) starts only when a version is picked.
 async fn warmup(State(i): S) -> Response {
-    let warm = warm_up(&i);
-    ok(json!({ "warm": warm, "blocked": i.blocked() }))
+    ok(json!({ "warm": false, "blocked": i.blocked() }))
 }
 
 fn set_settings(i: &Inner, next: Settings) {
@@ -406,7 +391,9 @@ fn do_resolve(i: &Arc<Inner>, hash: &str, file: i64) -> Result<Value, (StatusCod
         }
         prune_plays(&mut plays, hash, &open, MAX_PLAYS);
     }
-    let engine = i.engine().map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("The torrent part could not start: {e}")))?;
+    let engine = i.engine().map_err(|e| {
+        if i.blocked() { fail(StatusCode::CONFLICT, METERED) } else { fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("The torrent part could not start: {e}")) }
+    })?;
 
     let mut known = find_id(&engine, hash);
     // a torrent stuck in error (a full disk, say) is taken out and added again
@@ -673,7 +660,14 @@ async fn stream(State(i): S, Path((hash, file, _name)): Path<(String, usize, Str
     // Only a file that `resolve` chose in this run is served.
     let prepared = blocking(move || -> Result<(Arc<Engine>, usize), Response> {
         let known = lk(&inner.plays).get(&h).is_some_and(|p| p.served.contains(&file));
-        let engine = inner.running_engine().filter(|_| known).ok_or_else(|| err(StatusCode::NOT_FOUND, "That video is not being played."))?;
+        if !known {
+            return Err(err(StatusCode::NOT_FOUND, "That video is not being played."));
+        }
+        // The engine is gone after a block (or never came back): a player asking for its video is the need.
+        let engine = match inner.running_engine() {
+            Some(e) => e,
+            None => inner.engine().map_err(|_| if inner.blocked() { err(StatusCode::CONFLICT, METERED) } else { err(StatusCode::NOT_FOUND, "That video is not being played.") })?,
+        };
         let st = engine
             .stats()
             .into_iter()

@@ -489,32 +489,82 @@ fn stats_say_what_the_wait_is_for() {
 }
 
 #[test]
-fn warming_up_starts_the_engine_early_but_never_on_mobile_data() {
+fn the_engine_starts_when_a_version_is_picked_never_at_start_or_by_a_warm_up() {
     let t = tmp();
     let (svc, _, api) = start(&t.path().join("data-a"), options());
     assert!(svc.engine().is_none());
+    // the app calls these at start or on a title page: they answer, and touch no network
     let (s, v) = api.post("/warmup", "{}");
-    assert_eq!((s, &v["warm"]), (200, &serde_json::json!(true)), "{v}");
-    wait_until(10, "the engine to start", || svc.engine().is_some());
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["warm"], serde_json::json!(false), "a warm-up does nothing: {v}");
+    let (s, v) = api.post("/network", r#"{"metered":false}"#);
+    assert_eq!((s, &v["blocked"]), (200, &serde_json::json!(false)), "{v}");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(svc.engine().is_none(), "the engine (peer finding, listening port) must wait for a pick");
     svc.stop();
 
-    // the app says the connection is not metered once at start: that alone warms it up
+    // a version picked: now it starts
+    let seeder = two_files(t.path());
     let (svc, _, api) = start(&t.path().join("data-b"), options());
-    api.post("/network", r#"{"metered":false}"#);
-    wait_until(10, "the engine to start after the network call", || svc.engine().is_some());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    assert!(svc.engine().is_some());
+    assert_eq!(api.resolve(&hash, idx(&seeder, "a.mkv") as i64).0, 200);
     svc.stop();
+}
 
-    // on mobile data with the setting off nothing may start
-    let (svc, _, api) = start(&t.path().join("data-c"), options());
+#[test]
+fn on_mobile_data_with_the_setting_off_the_engine_never_starts_even_when_picked() {
+    let t = tmp();
+    let (svc, _, api) = start(&t.path().join("data"), options());
     api.post("/network", r#"{"metered":true}"#);
-    let (s, v) = api.post("/warmup", "{}");
-    assert_eq!((s, &v["warm"], &v["blocked"]), (200, &serde_json::json!(false), &serde_json::json!(true)), "{v}");
-    std::thread::sleep(Duration::from_millis(500));
+    let (s, _) = api.resolve(&"ab".repeat(20), 0);
+    assert_eq!(s, 409);
+    assert_eq!(api.post("/warmup", "{}").1["blocked"], serde_json::json!(true));
+    std::thread::sleep(Duration::from_millis(300));
     assert!(svc.engine().is_none(), "no torrent part may start on mobile data");
-    // allowing mobile data later is the person's choice; the next resolve or warm-up starts it
-    api.post("/settings", r#"{"mobile_data":true}"#);
-    assert_eq!(api.post("/warmup", "{}").1["warm"], serde_json::json!(true));
-    wait_until(10, "the engine to start once allowed", || svc.engine().is_some());
+    svc.stop();
+}
+
+#[test]
+fn becoming_metered_silences_the_engine_completely_and_unblocking_brings_it_back() {
+    let t = tmp();
+    let seeder = two_files(t.path());
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, idx(&seeder, "a.mkv") as i64);
+    let url = v["url"].as_str().unwrap().to_string();
+    let port = svc.engine().unwrap().listen_port().expect("the engine listens");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    // a player holds a stream open across the change
+    let held = api.open(&url, Some("bytes=0-"));
+
+    api.post("/network", r#"{"metered":true}"#);
+    assert!(svc.engine().is_none(), "the whole engine (listener and peer finding too) is stopped, not only paused");
+    wait_until(5, "the listening port to close", || std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    drop(held);
+
+    api.post("/network", r#"{"metered":false}"#);
+    wait_until(10, "the engine to come back for the torrent that was playing", || svc.torrents().iter().any(|s| s.state == "live"));
+    assert_eq!(api.open(&url, Some("bytes=0-99")).status(), 206);
+    svc.stop();
+}
+
+#[test]
+fn a_player_that_comes_back_after_a_block_restarts_the_engine() {
+    let t = tmp();
+    let seeder = two_files(t.path());
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, idx(&seeder, "a.mkv") as i64);
+    let url = v["url"].as_str().unwrap().to_string();
+    // everything is paused (idle), then the connection becomes metered and back
+    api.post("/close", "{}");
+    api.post("/network", r#"{"metered":true}"#);
+    assert!(svc.engine().is_none());
+    api.post("/network", r#"{"metered":false}"#);
+    assert!(svc.engine().is_none(), "nothing was playing, nothing needs the network yet");
+    assert_eq!(api.open(&url, Some("bytes=0-99")).status(), 206, "the player asking is the need");
+    assert!(svc.engine().is_some());
     svc.stop();
 }
 
