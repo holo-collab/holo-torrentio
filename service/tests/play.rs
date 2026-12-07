@@ -597,3 +597,134 @@ fn an_address_that_never_answers_is_given_up_on_after_a_few_seconds() {
     drop(filler);
     svc.stop();
 }
+
+/// Reads the next piece of a response body, giving up after [wait]: `None` = nothing came.
+fn next_chunk(api: &Api, resp: &mut reqwest::Response, wait: Duration) -> Option<Vec<u8>> {
+    api.rt.block_on(async { tokio::time::timeout(wait, resp.chunk()).await.ok().and_then(|r| r.ok()).flatten().map(|b| b.to_vec()) })
+}
+
+fn port_open(port: u16) -> bool {
+    std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+}
+
+#[test]
+fn a_read_waits_through_a_block_and_carries_on_from_the_same_byte() {
+    let t = tmp();
+    let seeder = seed(t.path(), "wait", &[("a.mkv", 12_000_000)], 9);
+    seeder.engine.set_limits(0, 1_500_000);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![seeder.addr], ..options() });
+    let hash = hash_of(&seeder);
+    let (s, v) = api.resolve(&hash, 0);
+    assert_eq!(s, 200, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    let port = svc.engine().unwrap().listen_port().unwrap();
+    let want = data(&seeder, "a.mkv");
+
+    let mut resp = api.open(&url, None);
+    let mut got: Vec<u8> = Vec::new();
+    while got.len() < 1_000_000 {
+        got.extend(next_chunk(&api, &mut resp, Duration::from_secs(20)).expect("bytes before the block"));
+    }
+    assert!(got[..] == want[..got.len()]);
+
+    api.post("/network", r#"{"metered":true}"#);
+    assert!(svc.engine().is_none(), "no engine while blocked");
+    wait_until(5, "the engine's port to close", || !port_open(port));
+    assert_eq!(api.stats(&hash)["state"], "blocked");
+    // the read waits: whatever was already in flight may still arrive, then nothing, and no failure
+    while let Some(c) = next_chunk(&api, &mut resp, Duration::from_millis(1200)) {
+        got.extend(c);
+    }
+    let held_at = got.len();
+    assert!(held_at < want.len(), "the whole file came through a block");
+    assert!(svc.engine().is_none());
+
+    api.post("/network", r#"{"metered":false}"#);
+    seeder.engine.set_limits(0, 0);
+    loop {
+        match next_chunk(&api, &mut resp, Duration::from_secs(40)) {
+            Some(c) => got.extend(c),
+            None => break,
+        }
+    }
+    assert_eq!(got.len(), want.len(), "the read did not carry on to the end");
+    assert!(got[..] == want[..], "bytes differ after the block");
+    // and a far seek after the block works too
+    let far = api.open(&url, Some("bytes=9000000-9100000"));
+    assert_eq!(far.status(), 206);
+    assert!(api.body(far)[..] == want[9_000_000..9_100_001]);
+    svc.stop();
+}
+
+#[test]
+fn a_request_made_while_blocked_waits_and_is_served_after() {
+    let t = tmp();
+    let seeder = seed(t.path(), "waitnew", &[("a.mkv", 6_000_000)], 11);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![seeder.addr], ..options() });
+    let hash = hash_of(&seeder);
+    let (_, v) = api.resolve(&hash, 0);
+    let url = v["url"].as_str().unwrap().to_string();
+    api.post("/network", r#"{"metered":true}"#);
+    assert!(svc.engine().is_none());
+    let want = data(&seeder, "a.mkv");
+    std::thread::scope(|sc| {
+        let waiting = sc.spawn(|| {
+            let r = api.open(&url, Some("bytes=3000000-3100000"));
+            (r.status().as_u16(), api.body(r))
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!waiting.is_finished(), "a request made while blocked must wait, not fail");
+        api.post("/network", r#"{"metered":false}"#);
+        let (status, body) = waiting.join().unwrap();
+        assert_eq!(status, 206);
+        assert!(body[..] == want[3_000_000..3_100_001]);
+    });
+    svc.stop();
+}
+
+#[test]
+fn after_the_last_video_closes_the_engine_stops_within_the_grace_time() {
+    let t = tmp();
+    let seeder = seed(t.path(), "grace", &[("a.mkv", 6_000_000)], 13);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![seeder.addr], grace: Duration::from_secs(2), ..options() });
+    let hash = hash_of(&seeder);
+    let (_, v) = api.resolve(&hash, 0);
+    let url = v["url"].as_str().unwrap().to_string();
+    let first = svc.engine().unwrap();
+    let port = first.listen_port().unwrap();
+    drop(first);
+    let resp = api.open(&url, Some("bytes=0-99999"));
+    assert_eq!(api.body(resp).len(), 100_000);
+    api.post("/close", "{}");
+    // a pick inside the grace time finds the engine still running
+    let (s, _) = api.resolve(&hash, 0);
+    assert_eq!(s, 200);
+    let again = svc.engine().expect("engine kept inside the grace time");
+    assert_eq!(again.listen_port().unwrap(), port, "the same engine");
+    drop(again);
+    api.post("/close", "{}");
+    wait_until(10, "the engine to stop after the grace time", || svc.engine().is_none());
+    wait_until(5, "the listening port to close", || !port_open(port));
+    // the next pick starts it again
+    let (s, v) = api.resolve(&hash, 0);
+    assert_eq!(s, 200, "{v}");
+    assert!(svc.engine().is_some());
+    svc.stop();
+}
+
+#[test]
+fn a_video_being_watched_keeps_the_engine_past_the_grace_time() {
+    let t = tmp();
+    let seeder = seed(t.path(), "watched", &[("a.mkv", 12_000_000)], 15);
+    seeder.engine.set_limits(0, 1_000_000);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![seeder.addr], grace: Duration::from_secs(1), ..options() });
+    let hash = hash_of(&seeder);
+    let (_, v) = api.resolve(&hash, 0);
+    let url = v["url"].as_str().unwrap().to_string();
+    let mut resp = api.open(&url, None);
+    let _ = next_chunk(&api, &mut resp, Duration::from_secs(20));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(svc.engine().is_some(), "a stream is open: the engine stays");
+    drop(resp);
+    svc.stop();
+}

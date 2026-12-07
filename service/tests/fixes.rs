@@ -127,7 +127,7 @@ fn old_files_are_evicted_before_the_disk_is_checked() {
 fn on_a_metered_connection_without_mobile_data_everything_waits() {
     let t = tmp();
     let seeder = seed(t.path(), "one", &[("a.mkv", 30 * MB)], 51);
-    let (svc, _, api) = start(&t.path().join("data"), options());
+    let (svc, _, api) = start(&t.path().join("data"), Options { block_wait: Duration::from_secs(1), ..options() });
     assert_eq!(api.get("/settings").1["mobile_data"], json!(false), "off by default");
     let hash = svc.add_local(&seeder.torrent, seeder.addr);
     let (_, v) = api.resolve(&hash, 0);

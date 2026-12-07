@@ -38,6 +38,10 @@ pub struct Options {
     pub fetch: Option<Fetch>,
     /// How long with no open stream before every torrent is paused.
     pub idle: Duration,
+    /// How long after the last video closed (and nothing is being resolved) the engine keeps running.
+    pub grace: Duration,
+    /// How long a request for a video waits while the connection is blocked before it is answered 409.
+    pub block_wait: Duration,
     /// How long `resolve` waits for a torrent's details.
     pub resolve_wait: Duration,
     /// Look for people through the DHT and trackers; tests turn it off so they never leave this computer.
@@ -52,9 +56,12 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { fetch: None, idle: Duration::from_secs(60), resolve_wait: Duration::from_secs(90), network: true, magnet_peers: Vec::new(), free_space: None, free_fn: None }
+        Options { fetch: None, idle: Duration::from_secs(60), grace: ENGINE_GRACE, block_wait: Duration::from_secs(300), resolve_wait: Duration::from_secs(90), network: true, magnet_peers: Vec::new(), free_space: None, free_fn: None }
     }
 }
+
+/// How long the engine keeps running after the last video was closed, so the next episode starts warm.
+pub const ENGINE_GRACE: Duration = Duration::from_secs(15);
 
 /// The first line the program prints, and what the library start answers.
 #[derive(Debug, Clone, Serialize)]
@@ -138,6 +145,14 @@ pub(crate) struct Inner {
     pub metered: AtomicBool,
     /// Torrents the metered block paused, to resume when it clears.
     pub blocked_paused: Mutex<Vec<String>>,
+    /// Counts up each time an engine is taken away (a block, the grace time, a stop), so a read
+    /// holding the old one knows to look for the new one.
+    pub epoch: tokio::sync::watch::Sender<u64>,
+    /// Resolves running now: the engine is not idle while one waits for a file list.
+    pub resolving: std::sync::atomic::AtomicUsize,
+    /// Held while a change of the network state is being applied, so a request does not look at the
+    /// engine halfway through its stopping or coming back.
+    pub restoring: Mutex<()>,
 }
 
 static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -180,7 +195,7 @@ impl Inner {
                     }
                 }
             }
-            stop_engine(engine);
+            self.retire(engine);
         } else {
             let hashes = std::mem::take(&mut *lk(&self.blocked_paused));
             if hashes.is_empty() {
@@ -191,6 +206,16 @@ impl Inner {
                 lk(&self.blocked_paused).extend(hashes);
                 return;
             };
+            // Only tests name sharers by hand; a restarted engine finds them again through the network.
+            if !self.opts.magnet_peers.is_empty() {
+                for h in &hashes {
+                    let file = lk(&self.plays).get(h).and_then(|p| p.file);
+                    if let (Some(s), Some(f)) = (engine.stats().into_iter().find(|s| &s.info_hash == h), file) {
+                        let _ = engine.remove(s.id, false);
+                        let _ = routes::do_resolve(self, h, f as i64);
+                    }
+                }
+            }
             for s in engine.stats() {
                 if s.state == "paused" && hashes.contains(&s.info_hash) {
                     let _ = engine.resume(s.id);
@@ -263,8 +288,31 @@ impl Inner {
         }
         let engine = lk(&self.engine).take();
         if let Some(engine) = engine {
-            stop_engine(engine);
+            self.retire(engine);
         }
+    }
+
+    /// Stops an engine already taken out of its slot, after telling the reads that hold it.
+    fn retire(&self, engine: Arc<Engine>) {
+        self.epoch.send_modify(|n| *n += 1);
+        stop_engine(engine);
+    }
+
+    /// Stops the engine when nothing is being watched or resolved and the grace time has passed.
+    /// Blocking. Answers whether it stopped one.
+    pub fn stop_if_unwatched(&self, grace: Duration) -> bool {
+        if !lk(&self.open).is_empty() || self.resolving.load(Ordering::SeqCst) > 0 || lk(&self.last_activity).elapsed() < grace {
+            return false;
+        }
+        let mut slot = lk(&self.engine);
+        // looked at again under the lock: a pick may have just started
+        if slot.is_none() || !lk(&self.open).is_empty() || self.resolving.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let engine = slot.take().expect("checked");
+        drop(slot);
+        self.retire(engine);
+        true
     }
 }
 
@@ -341,6 +389,9 @@ impl Service {
             trackers: Mutex::new(Trackers::with_max(REMEMBERED_ROWS)),
             metered: AtomicBool::new(false),
             blocked_paused: Mutex::new(Vec::new()),
+            epoch: tokio::sync::watch::channel(0).0,
+            resolving: std::sync::atomic::AtomicUsize::new(0),
+            restoring: Mutex::new(()),
             opts,
         });
         let app = routes::router(inner.clone());

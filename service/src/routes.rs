@@ -285,9 +285,14 @@ async fn network(State(i): S, body: Bytes) -> Response {
     let Some(metered) = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("metered").and_then(Value::as_bool)) else {
         return err(StatusCode::BAD_REQUEST, "The request must say whether the connection is metered.");
     };
-    i.metered.store(metered, Ordering::SeqCst);
     let inner = i.clone();
-    if let Err(e) = blocking(move || inner.apply_block()).await {
+    let applied = blocking(move || {
+        let _applying = lk(&inner.restoring);
+        inner.metered.store(metered, Ordering::SeqCst);
+        inner.apply_block();
+    })
+    .await;
+    if let Err(e) = applied {
         return e;
     }
     ok(json!({ "metered": metered, "blocked": i.blocked() }))
@@ -339,7 +344,12 @@ async fn resolve(State(i): S, body: Bytes) -> Response {
     }
     let inner = i.clone();
     let h = hash.clone();
-    let result = match blocking(move || do_resolve(&inner, &h, file)).await {
+    let result = match blocking(move || {
+        let _busy = Busy::new(&inner);
+        do_resolve(&inner, &h, file)
+    })
+    .await
+    {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -351,6 +361,23 @@ async fn resolve(State(i): S, body: Bytes) -> Response {
             }
             err(status, &message)
         }
+    }
+}
+
+/// Counts a resolve as running while it lives, so the engine is not stopped under it.
+struct Busy<'a>(&'a Inner);
+
+impl<'a> Busy<'a> {
+    fn new(i: &'a Inner) -> Busy<'a> {
+        i.resolving.fetch_add(1, Ordering::SeqCst);
+        Busy(i)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.resolving.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch_activity();
     }
 }
 
@@ -375,7 +402,7 @@ fn prune_plays(plays: &mut HashMap<String, Play>, keep: &str, open: &HashMap<Str
 
 const MAX_PLAYS: usize = 100;
 
-fn do_resolve(i: &Arc<Inner>, hash: &str, file: i64) -> Result<Value, (StatusCode, String)> {
+pub(crate) fn do_resolve(i: &Inner, hash: &str, file: i64) -> Result<Value, (StatusCode, String)> {
     let fail = |s: StatusCode, m: &str| (s, m.to_string());
     i.touch_activity();
     trace("resolve begins");
@@ -660,7 +687,9 @@ impl Drop for StreamGuard {
 
 async fn stream(State(i): S, Path((hash, file, _name)): Path<(String, usize, String)>, headers: HeaderMap) -> Response {
     let hash = hash.to_ascii_lowercase();
-    if i.blocked() {
+    // While blocked a request waits (the player sees a slow start, not a failure) until the block
+    // lifts; only after the wait runs out is it answered.
+    if i.blocked() && !wait_unblocked(&i, i.opts.block_wait).await {
         return err(StatusCode::CONFLICT, METERED);
     }
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(String::from);
@@ -668,6 +697,8 @@ async fn stream(State(i): S, Path((hash, file, _name)): Path<(String, usize, Str
     let h = hash.clone();
     // Only a file that `resolve` chose in this run is served.
     let prepared = blocking(move || -> Result<(Arc<Engine>, usize), Response> {
+        // after a block was lifted: wait for the engine to be back before looking for it
+        drop(lk(&inner.restoring));
         let known = lk(&inner.plays).get(&h).is_some_and(|p| p.served.contains(&file));
         if !known {
             return Err(err(StatusCode::NOT_FOUND, "That video is not being played."));
@@ -677,11 +708,16 @@ async fn stream(State(i): S, Path((hash, file, _name)): Path<(String, usize, Str
             Some(e) => e,
             None => inner.engine().map_err(|_| if inner.blocked() { err(StatusCode::CONFLICT, METERED) } else { err(StatusCode::NOT_FOUND, "That video is not being played.") })?,
         };
-        let st = engine
-            .stats()
-            .into_iter()
-            .find(|s| s.info_hash == h)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, "That video is not being played."))?;
+        // right after an engine came back the torrent may be put back a moment later
+        let mut st = engine.stats().into_iter().find(|s| s.info_hash == h);
+        for _ in 0..50 {
+            if st.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            st = engine.stats().into_iter().find(|s| s.info_hash == h);
+        }
+        let st = st.ok_or_else(|| err(StatusCode::NOT_FOUND, "That video is not being played."))?;
         if st.state == "paused" {
             // the player came back after the add-on paused everything
             engine.resume(st.id).map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, SOMETHING_WRONG))?;
@@ -699,34 +735,181 @@ async fn stream(State(i): S, Path((hash, file, _name)): Path<(String, usize, Str
         Ok(Err(e)) | Err(e) => return e,
     };
     let guard = StreamGuard::new(i.clone(), &hash);
-    // librqbit needs its own runtime for reading: open and read there, and hand the bytes over.
-    let handle = engine.handle();
-    match handle.spawn(pumped(engine, id, file, range, guard)).await {
-        Ok(r) => r,
-        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, SOMETHING_WRONG),
+    pumped(i.clone(), hash, engine, id, file, range, guard).await
+}
+
+/// Waits until the connection is no longer blocked; false when [limit] ran out or the add-on is stopping.
+async fn wait_unblocked(i: &Inner, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    while i.blocked() {
+        if i.down.load(Ordering::SeqCst) || Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
+/// An engine held by a read. Letting go happens on a plain thread: the last holder of an engine
+/// drops its runtime, which must not happen inside another runtime (or its own).
+struct Held(Option<Arc<Engine>>);
+
+impl Held {
+    fn engine(&self) -> &Arc<Engine> {
+        self.0.as_ref().expect("held until dropped")
     }
 }
 
-async fn pumped(engine: Arc<Engine>, id: usize, file: usize, range: Option<String>, guard: StreamGuard) -> Response {
-    let resp = serve_file(engine, id, file, range.as_deref()).await;
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(e) = self.0.take() {
+            drop(std::thread::spawn(move || drop(e)));
+        }
+    }
+}
+
+/// One engine's reading of a file: its task (on the engine's own runtime) hands the bytes over.
+struct Reader {
+    engine: Held,
+    task: tokio::task::JoinHandle<()>,
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+}
+
+impl Reader {
+    /// Starts reading [body] on [engine]'s runtime.
+    fn start(engine: Arc<Engine>, body: Body) -> Reader {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let task = engine.handle().spawn(async move {
+            let mut data = body.into_data_stream();
+            while let Some(next) = data.next().await {
+                let failed = next.is_err();
+                if tx.send(next.map_err(std::io::Error::other)).await.is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Reader { engine: Held(Some(engine)), task, rx }
+    }
+
+    /// Ends the reading and gives the engine up from a thread that may drop its runtime.
+    async fn end(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        // dropping self (the engine and the channel) lets go of the engine from a plain thread
+    }
+}
+
+/// A new reading of [file] from byte [from] to [end] (inclusive) on the engine that is running now,
+/// started if need be and the torrent put back if it is gone. Waits while blocked. None = the player
+/// went away or the add-on is stopping.
+async fn reconnect(i: &Arc<Inner>, hash: &str, file: usize, from: u64, end: u64, client_gone: impl Fn() -> bool) -> Option<(Reader, Response)> {
+    loop {
+        if client_gone() || i.down.load(Ordering::SeqCst) {
+            return None;
+        }
+        if i.blocked() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+        let (inner, h) = (i.clone(), hash.to_string());
+        let found = blocking(move || -> Result<(Arc<Engine>, usize), String> {
+            let _busy = Busy::new(&inner);
+            let engine = inner.engine().map_err(|e| e.to_string())?;
+            let known = find_id(&engine, &h);
+            let id = match known {
+                Some(id) => id,
+                None => {
+                    do_resolve(&inner, &h, file as i64).map_err(|e| e.1)?;
+                    find_id(&engine, &h).ok_or("the torrent did not come back")?
+                }
+            };
+            if engine.stats().into_iter().any(|s| s.id == id && s.state == "paused") {
+                engine.resume(id).map_err(|e| e.to_string())?;
+            }
+            Ok((engine, id))
+        })
+        .await;
+        if let Ok(Ok((engine, id))) = found {
+            let range = format!("bytes={from}-{end}");
+            let e2 = engine.clone();
+            if let Ok(resp) = engine.handle().spawn(async move { serve_file(e2, id, file, Some(&range)).await }).await {
+                if resp.status().is_success() {
+                    let (parts, body) = resp.into_parts();
+                    let reader = Reader::start(engine, body);
+                    return Some((reader, Response::from_parts(parts, Body::empty())));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Answers a request and keeps the body coming across an engine stopping and starting again
+/// (a block lifted, the network gone and back): the read waits, then goes on from the same byte.
+async fn pumped(i: Arc<Inner>, hash: String, engine: Arc<Engine>, id: usize, file: usize, range: Option<String>, guard: StreamGuard) -> Response {
+    let e2 = engine.clone();
+    let first = engine.handle().spawn(async move { serve_file(e2, id, file, range.as_deref()).await }).await;
+    let resp = match first {
+        Ok(r) => r,
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, SOMETHING_WRONG),
+    };
     if !resp.status().is_success() {
         return resp;
     }
     let (parts, body) = resp.into_parts();
+    let count: u64 = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let start: u64 = parts
+        .headers
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes "))
+        .and_then(|v| v.split('-').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut reader = Some(Reader::start(engine, body));
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::spawn(async move {
         let _guard = guard;
-        let mut data = body.into_data_stream();
-        loop {
-            tokio::select! {
-                // the player went away: drop the stream now, even if it waits for a missing piece
-                _ = tx.closed() => break,
-                next = data.next() => match next {
-                    None => break,
-                    Some(Ok(b)) => { if tx.send(Ok(b)).await.is_err() { break; } }
-                    Some(Err(e)) => { let _ = tx.send(Err(std::io::Error::other(e))).await; break; }
+        let mut sent: u64 = 0;
+        let mut epoch = i.epoch.subscribe();
+        'read: while sent < count {
+            let lost = tokio::select! {
+                _ = tx.closed() => break 'read,
+                changed = epoch.changed() => {
+                    // another engine than ours is the current one (or none): ours is being stopped
+                    changed.is_ok() && !reader.as_ref().is_some_and(|r| i.running_engine().is_some_and(|e| Arc::ptr_eq(&e, r.engine.engine())))
+                }
+                next = async { match reader.as_mut() { Some(r) => r.rx.recv().await, None => None } } => match next {
+                    Some(Ok(b)) => {
+                        sent += b.len() as u64;
+                        if tx.send(Ok(b)).await.is_err() { break 'read; }
+                        false
+                    }
+                    // the reading ended early or failed: if our engine is not the current one, that is why
+                    other => {
+                        let engine_gone = !reader.as_ref().is_some_and(|r| i.running_engine().is_some_and(|e| Arc::ptr_eq(&e, r.engine.engine())));
+                        if !engine_gone {
+                            if let Some(Err(e)) = other { let _ = tx.send(Err(e)).await; }
+                            break 'read;
+                        }
+                        true
+                    }
                 },
+            };
+            if !lost {
+                continue;
             }
+            // wait for an engine again, and read on from the byte after the last one sent
+            if let Some(old) = reader.take() {
+                old.end().await;
+            }
+            match reconnect(&i, &hash, file, start + sent, start + count - 1, || tx.is_closed()).await {
+                Some((r, _)) => reader = Some(r),
+                None => break 'read,
+            }
+        }
+        if let Some(r) = reader.take() {
+            r.end().await;
         }
     });
     let out = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
@@ -762,13 +945,22 @@ async fn stop(State(i): S) -> Response {
 /// Pauses everything when no stream has been open for the idle time.
 pub(crate) async fn idle_watch(i: Arc<Inner>) {
     let idle = i.opts.idle;
-    let tick = (idle / 4).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let grace = i.opts.grace;
+    let tick = (idle / 4).min(grace / 3).clamp(Duration::from_millis(50), Duration::from_secs(5));
     loop {
         tokio::select! {
             _ = i.stop.cancelled() => return,
             _ = tokio::time::sleep(tick) => {}
         }
-        if i.running_engine().is_none() || i.paused_idle.load(Ordering::SeqCst) {
+        if i.running_engine().is_none() {
+            continue;
+        }
+        // nothing torrent-related runs unless something is being watched
+        let inner = i.clone();
+        if let Ok(true) = tokio::task::spawn_blocking(move || inner.stop_if_unwatched(grace)).await {
+            continue;
+        }
+        if i.paused_idle.load(Ordering::SeqCst) {
             continue;
         }
         if !lk(&i.open).is_empty() || lk(&i.last_activity).elapsed() < idle {
