@@ -882,3 +882,63 @@ fn leaving_while_the_file_list_is_still_being_looked_for_ends_the_wait_and_the_e
     assert!(took < grace + Duration::from_secs(4), "{took:?}");
     svc.stop();
 }
+
+/// Whether this process still has a UDP socket bound to [port] (the engine's uTP socket shares the TCP port).
+fn udp_open(port: u16) -> bool {
+    let hex = format!(":{port:04X} ");
+    ["/proc/net/udp", "/proc/net/udp6"].iter().any(|f| std::fs::read_to_string(f).map(|t| t.lines().skip(1).any(|l| l.split_whitespace().nth(1).is_some_and(|a| format!("{a} ").ends_with(&hex)))).unwrap_or(false))
+}
+
+/// A player like ExoPlayer on a slow version: several reads in flight, each reading a little and
+/// often waiting for the next part; the sharer gives about a quarter of a megabyte a second.
+fn slow_player_leaves(close_call: bool) -> Duration {
+    let t = tmp();
+    let seeder = seed(t.path(), "trickle", &[("a.mkv", 30_000_000)], 27);
+    seeder.engine.set_limits(0, 250_000);
+    let relay = Relay::new(seeder.addr);
+    let grace = Duration::from_secs(2);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![relay.addr], grace, ..options() });
+    let hash = hash_of(&seeder);
+    let (s, v) = api.resolve(&hash, 0);
+    assert_eq!(s, 200, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    let engine = svc.engine().unwrap();
+    let port = engine.listen_port().unwrap();
+    let weak = std::sync::Arc::downgrade(&engine);
+    drop(engine);
+    // three requests at once: the start, the middle and the end of the file
+    let mut reads: Vec<reqwest::Response> = ["bytes=0-", "bytes=12000000-", "bytes=27000000-"].iter().map(|r| api.open(&url, Some(r))).collect();
+    wait_until(10, "three streams open", || svc.open_streams() == 3);
+    // read a little from each, slowly, for a few seconds
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        for r in reads.iter_mut() {
+            let _ = next_chunk(&api, r, Duration::from_millis(300));
+        }
+    }
+    let left_at = Instant::now();
+    if close_call {
+        api.post("/close", "{}");
+    }
+    drop(reads);
+    wait_until(30, "the engine to be gone", || svc.engine().is_none());
+    wait_until(30, "every outside socket to be closed", || !port_open(port) && !udp_open(port));
+    wait_until(30, "nothing to still hold the engine", || weak.upgrade().is_none());
+    let took = left_at.elapsed();
+    svc.stop();
+    took
+}
+
+#[test]
+fn a_slow_player_with_reads_in_flight_leaves_and_the_engine_goes_quiet_after_close() {
+    let took = slow_player_leaves(true);
+    eprintln!("MEASURE slow player, close call and connections dropped: {took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+#[test]
+fn a_slow_player_with_reads_in_flight_leaves_and_the_engine_goes_quiet_without_close() {
+    let took = slow_player_leaves(false);
+    eprintln!("MEASURE slow player, connections dropped only: {took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
