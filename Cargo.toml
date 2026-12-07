@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["engine", "service", "catalog"]
+members = ["engine", "service", "catalog", "vendor/librqbit"]
+default-members = ["engine", "service", "catalog"]
 
 [profile.release]
 lto = true
@@ -11,3 +12,8 @@ strip = true
 # Checking a 40 MB file in an unoptimised build is too slow for the tests
 [profile.dev.package."*"]
 opt-level = 2
+
+# librqbit 9.1.0 (Apache-2.0) with one local change: a peer that has shown it is quick takes over
+# the first pieces a player waits on from a slow peer (vendor/librqbit/src/piece_tracker.rs, "Local change").
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }
