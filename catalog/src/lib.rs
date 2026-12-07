@@ -2,6 +2,7 @@
 
 pub mod cinemeta;
 pub mod kitsu;
+pub mod language;
 pub mod shape;
 pub mod torrentio;
 

@@ -162,6 +162,7 @@ pub fn versions(json: &Value, episode_url: &str) -> Value {
             .and_then(Value::as_str)
             .filter(|f| !f.is_empty())
             .unwrap_or(release);
+        let marks = crate::language::language_marks(title, s.get("behaviorHints").and_then(|b| b.get("filename")).and_then(Value::as_str).unwrap_or(""));
         rows.push((
             res,
             sharers,
@@ -177,6 +178,10 @@ pub fn versions(json: &Value, episode_url: &str) -> Value {
                 "audio": [],
                 "bytes": size_bytes(&size),
                 "sharers": sharers,
+                // `audio` above is the player's own track list and stays empty; this is the listing's word for it
+                "languages": marks.languages,
+                "sub_languages": marks.sub_languages,
+                "audio_kind": marks.audio,
             }),
         ));
     }

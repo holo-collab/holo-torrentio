@@ -133,7 +133,10 @@ fn a_version_row_reads_quality_size_sharers() {
             "subtitles": [],
             "audio": [],
             "bytes": 1450000000u64,
-            "sharers": 54
+            "sharers": 54,
+            "languages": [],
+            "sub_languages": [],
+            "audio_kind": "unknown"
         })
     );
     // a row with no file name: the release line is the detail; no quality: just size and sharers
@@ -150,6 +153,27 @@ fn a_version_row_reads_quality_size_sharers() {
     assert_eq!(row["resolution"], 0);
     assert_eq!(row["bytes"], 531710000u64);
     assert_eq!(row["token"], "tio|abcdefabcdefabcdefabcdefabcdefabcdefabcd|3");
+}
+
+#[test]
+fn version_rows_carry_their_languages() {
+    let streams = json!({"streams": [
+        {"name": "Torrentio\n1080p", "title": "Made Up Show S01E01 1080p Dual Audio [Hindi - English] ESub\n👤 9 💾 1.2 GB ⚙️ SiteA\nDual Audio / 🇬🇧 / 🇮🇳",
+         "infoHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "fileIdx": 1},
+        {"name": "Torrentio\n720p", "title": "Made Up Show S01E01 720p VOSTFR\n👤 4 💾 400 MB ⚙️ SiteA\n🇫🇷",
+         "infoHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+        {"name": "Torrentio\n480p", "title": "Made Up Show S01E01 480p\n👤 2 💾 200 MB ⚙️ SiteA",
+         "infoHash": "cccccccccccccccccccccccccccccccccccccccc"},
+    ]});
+    let v = torrentio::versions(&streams, "series/tt1:1:1");
+    let list = video_list(&v);
+    let row = |n: usize| (&list[n]["languages"], &list[n]["sub_languages"], &list[n]["audio_kind"]);
+    assert_eq!(row(0), (&json!(["en", "hi"]), &json!(["en"]), &json!("dual")));
+    assert_eq!(row(1), (&json!([]), &json!(["fr"]), &json!("unknown")));
+    assert_eq!(row(2), (&json!([]), &json!([]), &json!("unknown")));
+    // the old fields are all still there, and `audio` is still the list it was
+    assert_eq!(list[0]["audio"], json!([]));
+    assert_eq!(list[0]["subtitles"], json!([]));
 }
 
 #[test]
