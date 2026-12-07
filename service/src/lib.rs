@@ -152,6 +152,8 @@ pub(crate) struct Inner {
     pub resolving: std::sync::atomic::AtomicUsize,
     /// Counts up at each `close` call: the app says the player is gone, so streams open before it are over.
     pub closed: tokio::sync::watch::Sender<u64>,
+    /// The same count, for blocking code that cannot await.
+    pub close_count: std::sync::atomic::AtomicU64,
     /// Held while a change of the network state is being applied, so a request does not look at the
     /// engine halfway through its stopping or coming back.
     pub restoring: Mutex<()>,
@@ -399,6 +401,7 @@ impl Service {
             epoch: tokio::sync::watch::channel(0).0,
             resolving: std::sync::atomic::AtomicUsize::new(0),
             closed: tokio::sync::watch::channel(0).0,
+            close_count: std::sync::atomic::AtomicU64::new(0),
             restoring: Mutex::new(()),
             opts,
         });

@@ -17,7 +17,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use holo_torrentio_catalog::{Feed, cinemeta, kitsu, shape::percent_encode, torrentio};
-use holo_torrentio_engine::{Engine, GAVE_UP};
+use holo_torrentio_engine::{CANCELLED, Engine, GAVE_UP};
 use serde_json::{Value, json};
 
 use crate::{
@@ -445,11 +445,15 @@ pub(crate) fn do_resolve(i: &Inner, hash: &str, file: i64) -> Result<Value, (Sta
             let magnet = torrentio::magnet_plus(hash, &sources);
             *lk(&i.last_magnet) = Some(magnet.clone());
             trace("magnet added, waiting for the file list");
-            match engine.add_magnet_within(&magnet, i.opts.resolve_wait, true, &i.opts.magnet_peers) {
+            // the app closing its player ends this wait: nobody is watching what it looks for
+            let closes_at_start = i.close_count.load(Ordering::SeqCst);
+            let left = || i.close_count.load(Ordering::SeqCst) != closes_at_start;
+            match engine.add_magnet_unless(&magnet, i.opts.resolve_wait, true, &i.opts.magnet_peers, &left) {
                 Ok(a) => {
                     trace("file list known");
                     a.id
                 }
+                Err(e) if e.to_string().contains(CANCELLED) => return Err(fail(StatusCode::CONFLICT, "The player was closed.")),
                 Err(e) if e.to_string().contains(GAVE_UP) => return Err(fail(StatusCode::GATEWAY_TIMEOUT, NOBODY)),
                 Err(e) => return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not start this version: {e}"))),
             }
@@ -927,6 +931,7 @@ async fn pumped(i: Arc<Inner>, hash: String, engine: Arc<Engine>, id: usize, fil
 
 async fn close(State(i): S) -> Response {
     let inner = i.clone();
+    i.close_count.fetch_add(1, Ordering::SeqCst);
     i.closed.send_modify(|n| *n += 1);
     match blocking(move || {
         inner.pause_all();

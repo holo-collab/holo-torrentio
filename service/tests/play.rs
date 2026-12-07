@@ -316,7 +316,8 @@ fn a_resolve_with_nobody_sharing_says_so() {
     let started = Instant::now();
     let h = hash.clone();
     let seen = std::thread::scope(|sc| {
-        let worker = sc.spawn(|| api.resolve(&h, 0));
+        let apiref = &api;
+        let worker = sc.spawn(move || apiref.resolve(&h, 0));
         // while it waits, the stats say it is still finding people
         let mut seen = Vec::new();
         while !worker.is_finished() {
@@ -463,7 +464,8 @@ fn stats_say_what_the_wait_is_for() {
     let hash = "cd".repeat(20);
     let h = hash.clone();
     let seen = std::thread::scope(|sc| {
-        let worker = sc.spawn(|| api.resolve(&h, 0));
+        let apiref = &api;
+        let worker = sc.spawn(move || apiref.resolve(&h, 0));
         let mut seen = Vec::new();
         while !worker.is_finished() {
             seen.push(api.stats(&hash)["stage"].as_str().unwrap_or("MISSING").to_string());
@@ -793,5 +795,90 @@ fn the_close_call_ends_streams_a_player_left_open_and_the_engine_follows_soon() 
     let took = closed_at.elapsed();
     eprintln!("MEASURE last stream closed to fully stopped: {took:?}");
     assert!(took < grace + Duration::from_secs(4), "too slow to go quiet: {took:?}");
+    svc.stop();
+}
+
+/// A stream that never got its first part (the sharers do not answer), left by the player.
+fn waiting_for_the_first_part(leave: impl Fn(&Api, reqwest::Response)) -> Duration {
+    let t = tmp();
+    let seeder = seed(t.path(), "firstpart", &[("a.mkv", 12_000_000)], 23);
+    let relay = Relay::new(seeder.addr);
+    let grace = Duration::from_secs(2);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![relay.addr], grace, ..options() });
+    let hash = hash_of(&seeder);
+    let (s, v) = api.resolve(&hash, 0);
+    assert_eq!(s, 200, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    let engine = svc.engine().unwrap();
+    let port = engine.listen_port().unwrap();
+    let weak = std::sync::Arc::downgrade(&engine);
+    drop(engine);
+    // the sharer goes away before anything of the file arrived
+    relay.cut();
+    std::thread::sleep(Duration::from_millis(500));
+    let resp = api.open(&url, Some("bytes=6000000-"));
+    wait_until(10, "the stream to be open", || svc.open_streams() == 1);
+    std::thread::sleep(Duration::from_secs(2));
+    let left_at = Instant::now();
+    leave(&api, resp);
+    wait_until(30, "the engine to be fully stopped", || svc.engine().is_none() && !port_open(port));
+    // and really gone: nothing still holds it (its sockets and threads go with it)
+    wait_until(30, "nothing to hold the stopped engine any more", || weak.upgrade().is_none());
+    let took = left_at.elapsed();
+    svc.stop();
+    took
+}
+
+#[test]
+fn a_player_leaving_a_stream_still_waiting_for_its_first_part_lets_the_engine_go_via_close() {
+    let took = waiting_for_the_first_part(|api, resp| {
+        api.post("/close", "{}");
+        drop(resp);
+    });
+    eprintln!("MEASURE close while waiting: {took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+#[test]
+fn a_player_dropping_a_stream_still_waiting_for_its_first_part_lets_the_engine_go_without_close() {
+    let took = waiting_for_the_first_part(|_, resp| drop(resp));
+    eprintln!("MEASURE dropped while waiting: {took:?}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+#[test]
+fn leaving_while_the_file_list_is_still_being_looked_for_ends_the_wait_and_the_engine_follows() {
+    let t = tmp();
+    // a sharer that takes the connection and never says anything: a version that never got going
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = silent.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for c in silent.incoming().flatten() {
+            held.push(c);
+        }
+    });
+    let grace = Duration::from_secs(2);
+    let (svc, _, api) = start(&t.path().join("data"), Options { resolve_wait: Duration::from_secs(60), magnet_peers: vec![dead], grace, ..options() });
+    let hash = "ef".repeat(20);
+    let started = Instant::now();
+    let took = std::thread::scope(|sc| {
+        let h = hash.clone();
+        let apiref = &api;
+        let worker = sc.spawn(move || apiref.resolve(&h, 0));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(svc.engine().is_some() && !worker.is_finished());
+        let left_at = Instant::now();
+        // what the app sends when the player is left
+        api.post("/close", "{}");
+        wait_until(20, "the engine to be gone", || svc.engine().is_none());
+        let took = left_at.elapsed();
+        let (status, v) = worker.join().unwrap();
+        eprintln!("resolve answered {status} {v} after {:?}", started.elapsed());
+        assert_ne!(status, 200);
+        took
+    });
+    eprintln!("MEASURE left while looking for the file list: {took:?} (total {:?})", started.elapsed());
+    assert!(took < grace + Duration::from_secs(4), "{took:?}");
     svc.stop();
 }

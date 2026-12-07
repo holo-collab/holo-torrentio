@@ -99,6 +99,9 @@ pub struct Engine {
 /// The error text of [Engine::add_magnet_within] when nobody sent the details in time.
 pub const GAVE_UP: &str = "gave up waiting for the torrent's details";
 
+/// The error text of [Engine::add_magnet_unless] when the caller no longer wants the torrent.
+pub const CANCELLED: &str = "the wait was cancelled";
+
 /// How long choosing files waits for a new torrent's check of the disk.
 const INIT_WAIT: Duration = Duration::from_secs(120);
 
@@ -199,6 +202,11 @@ impl Engine {
     }
 
     fn add_within(&self, what: AddTorrent<'_>, opts: AddTorrentOptions, limit: Option<Duration>) -> anyhow::Result<Added> {
+        self.add_within_unless(what, opts, limit, &|| false)
+    }
+
+    /// As [add_within]; also gives up (error text [CANCELLED]) once [cancelled] says so, checked a few times a second.
+    fn add_within_unless(&self, what: AddTorrent<'_>, opts: AddTorrentOptions, limit: Option<Duration>, cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<Added> {
         // A magnet's lookup isn't tied to the engine's stop on its own: end it when the engine stops
         let stopped = self.session.cancellation_token().clone();
         let r = self.rt.block_on(async {
@@ -212,6 +220,7 @@ impl Engine {
                 r = self.session.add_torrent(what, Some(opts)) => r,
                 _ = stopped.cancelled() => Err(anyhow::anyhow!("the engine stopped")),
                 _ = wait => Err(anyhow::anyhow!("{}", GAVE_UP)),
+                _ = async { while !cancelled() { tokio::time::sleep(Duration::from_millis(200)).await } } => Err(anyhow::anyhow!("{}", CANCELLED)),
             }
         })?;
         let (id, h) = match r {
@@ -236,8 +245,13 @@ impl Engine {
     /// be chosen first.
     /// [peers] are tried at once, besides whatever the DHT and trackers give.
     pub fn add_magnet_within(&self, uri: &str, limit: Duration, paused: bool, peers: &[SocketAddr]) -> anyhow::Result<Added> {
+        self.add_magnet_unless(uri, limit, paused, peers, &|| false)
+    }
+
+    /// As [add_magnet_within], and the wait also ends (error text [CANCELLED]) when [cancelled] turns true.
+    pub fn add_magnet_unless(&self, uri: &str, limit: Duration, paused: bool, peers: &[SocketAddr], cancelled: &(dyn Fn() -> bool + Sync)) -> anyhow::Result<Added> {
         let initial_peers = (!peers.is_empty()).then(|| peers.to_vec());
-        self.add_within(AddTorrent::from_url(uri), AddTorrentOptions { paused, initial_peers, ..Self::opts() }, Some(limit))
+        self.add_within_unless(AddTorrent::from_url(uri), AddTorrentOptions { paused, initial_peers, ..Self::opts() }, Some(limit), cancelled)
     }
 
     /// A .torrent file's address. Fetched by the engine.
