@@ -740,6 +740,38 @@ impl TorrentStateLive {
         Ok(true)
     }
 
+    /// Local change (Holo Manga): tries every peer waiting out its backoff again now, with the
+    /// backoff reset. For when the network came back: a peer that died while it was away would
+    /// otherwise wait the full backoff (minutes after a few failed tries). Answers how many.
+    pub fn retry_dead_peers_now(&self) -> usize {
+        let dead: Vec<SocketAddr> = self
+            .peers
+            .states
+            .iter()
+            .filter(|e| matches!(e.value().get_state(), PeerState::Dead))
+            .map(|e| *e.key())
+            .collect();
+        let mut n = 0;
+        for addr in dead {
+            let queued = self
+                .peers
+                .with_peer_mut(addr, "retry_dead_peer", |peer| {
+                    if matches!(peer.get_state(), PeerState::Dead) {
+                        peer.stats.reset_backoff();
+                        peer.set_state(PeerState::Queued, &self.peers);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if queued && self.peer_queue_tx.send(addr).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     pub fn stats_snapshot(&self) -> StatsSnapshot {
         use Ordering::*;
         let downloaded_bytes = self.stats.downloaded_and_checked_bytes.load(Relaxed);

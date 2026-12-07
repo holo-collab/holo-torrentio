@@ -315,6 +315,12 @@ impl Engine {
         self.rt.block_on(self.session.unpause(&h))
     }
 
+    /// The network came back: every torrent tries the sharers it lost again now instead of
+    /// waiting out their back-off. Answers how many tries were queued.
+    pub fn retry_peers_now(&self) -> usize {
+        self.session.with_torrents(|it| it.filter_map(|(_, h)| h.live()).map(|l| l.retry_dead_peers_now()).sum())
+    }
+
     /// Forgets a torrent; [delete_files] also removes what it downloaded.
     pub fn remove(&self, id: usize, delete_files: bool) -> anyhow::Result<()> {
         self.rt.block_on(self.session.delete(TorrentIdOrHash::Id(id), delete_files))

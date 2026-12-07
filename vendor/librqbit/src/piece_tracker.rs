@@ -1,4 +1,4 @@
-// changed from upstream 9.1.0: a quick peer takes over one of a stream's next pieces from a slow peer (marked "Local change" below).
+// changed from upstream 9.1.0: a quick peer takes over one of a stream's next pieces from a slow peer (marked "Local change" below); also retry_dead_peers_now in torrent_state/live/mod.rs.
 //! Coordinates piece download state by wrapping ChunkTracker with inflight piece tracking.
 //!
 //! This module provides the [`PieceTracker`] type which encapsulates the relationship between

@@ -290,6 +290,12 @@ async fn network(State(i): S, body: Bytes) -> Response {
         let _applying = lk(&inner.restoring);
         inner.metered.store(metered, Ordering::SeqCst);
         inner.apply_block();
+        // The app says this whenever the network changes: sharers lost while it was away are tried again now.
+        if !inner.blocked() {
+            if let Some(engine) = inner.running_engine() {
+                engine.retry_peers_now();
+            }
+        }
     })
     .await;
     if let Err(e) = applied {
@@ -872,9 +878,12 @@ async fn pumped(i: Arc<Inner>, hash: String, engine: Arc<Engine>, id: usize, fil
         let _guard = guard;
         let mut sent: u64 = 0;
         let mut epoch = i.epoch.subscribe();
+        let mut closed = i.closed.subscribe();
         'read: while sent < count {
             let lost = tokio::select! {
                 _ = tx.closed() => break 'read,
+                // the app closed its player: this stream is over even if the connection is still open
+                _ = closed.changed() => break 'read,
                 changed = epoch.changed() => {
                     // another engine than ours is the current one (or none): ours is being stopped
                     changed.is_ok() && !reader.as_ref().is_some_and(|r| i.running_engine().is_some_and(|e| Arc::ptr_eq(&e, r.engine.engine())))
@@ -918,6 +927,7 @@ async fn pumped(i: Arc<Inner>, hash: String, engine: Arc<Engine>, id: usize, fil
 
 async fn close(State(i): S) -> Response {
     let inner = i.clone();
+    i.closed.send_modify(|n| *n += 1);
     match blocking(move || {
         inner.pause_all();
         inner.paused_idle.store(true, Ordering::SeqCst);
@@ -946,7 +956,7 @@ async fn stop(State(i): S) -> Response {
 pub(crate) async fn idle_watch(i: Arc<Inner>) {
     let idle = i.opts.idle;
     let grace = i.opts.grace;
-    let tick = (idle / 4).min(grace / 3).clamp(Duration::from_millis(50), Duration::from_secs(5));
+    let tick = (idle / 4).min(grace / 3).clamp(Duration::from_millis(50), Duration::from_secs(1));
     loop {
         tokio::select! {
             _ = i.stop.cancelled() => return,

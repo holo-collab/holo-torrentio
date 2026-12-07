@@ -150,6 +150,8 @@ pub(crate) struct Inner {
     pub epoch: tokio::sync::watch::Sender<u64>,
     /// Resolves running now: the engine is not idle while one waits for a file list.
     pub resolving: std::sync::atomic::AtomicUsize,
+    /// Counts up at each `close` call: the app says the player is gone, so streams open before it are over.
+    pub closed: tokio::sync::watch::Sender<u64>,
     /// Held while a change of the network state is being applied, so a request does not look at the
     /// engine halfway through its stopping or coming back.
     pub restoring: Mutex<()>,
@@ -323,11 +325,16 @@ pub(crate) const BLOCKED: &str = "mobile data is not allowed";
 fn stop_engine(engine: Arc<Engine>) {
     // The engine owns a runtime, which must not be dropped from inside another one.
     let _ = std::thread::spawn(move || {
+        trace("engine stopping");
         match Arc::try_unwrap(engine) {
             Ok(e) => e.stop(),
             // someone still holds it: stop the torrents; the last holder frees the rest
-            Err(e) => e.halt(),
+            Err(e) => {
+                trace("engine still held: halting only");
+                e.halt()
+            }
         }
+        trace("engine stopped");
     })
     .join();
 }
@@ -391,6 +398,7 @@ impl Service {
             blocked_paused: Mutex::new(Vec::new()),
             epoch: tokio::sync::watch::channel(0).0,
             resolving: std::sync::atomic::AtomicUsize::new(0),
+            closed: tokio::sync::watch::channel(0).0,
             restoring: Mutex::new(()),
             opts,
         });

@@ -728,3 +728,70 @@ fn a_video_being_watched_keeps_the_engine_past_the_grace_time() {
     drop(resp);
     svc.stop();
 }
+
+#[test]
+fn a_waiting_read_resumes_when_the_path_to_the_sharer_comes_back() {
+    let t = tmp();
+    let seeder = seed(t.path(), "path", &[("a.mkv", 12_000_000)], 17);
+    seeder.engine.set_limits(0, 4_000_000);
+    let relay = Relay::new(seeder.addr);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![relay.addr], ..options() });
+    let hash = hash_of(&seeder);
+    let (s, v) = api.resolve(&hash, 0);
+    assert_eq!(s, 200, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    let want = data(&seeder, "a.mkv");
+    let mut resp = api.open(&url, None);
+    let mut got: Vec<u8> = Vec::new();
+    while got.len() < 1_000_000 {
+        got.extend(next_chunk(&api, &mut resp, Duration::from_secs(20)).expect("bytes before the cut"));
+    }
+    relay.cut();
+    // the network is away: what was in flight arrives, then nothing
+    while let Some(c) = next_chunk(&api, &mut resp, Duration::from_millis(1500)) {
+        got.extend(c);
+    }
+    assert!(got.len() < want.len());
+    let cut_at = got.len();
+    std::thread::sleep(Duration::from_secs(3));
+    relay.restore();
+    let back = Instant::now();
+    // the app says so whenever the network changes: that is the add-on's cue to look for sharers again now
+    api.post("/network", r#"{"metered":false}"#);
+    loop {
+        match next_chunk(&api, &mut resp, Duration::from_secs(60)) {
+            Some(c) => got.extend(c),
+            None => break,
+        }
+    }
+    eprintln!("MEASURE resumed {:?} after the path returned, {} bytes were held", back.elapsed(), cut_at);
+    assert_eq!(got.len(), want.len(), "the read never resumed after the path came back");
+    assert!(back.elapsed() < Duration::from_secs(8), "the sharer was only retried after its backoff: {:?}", back.elapsed());
+    assert!(got[..] == want[..]);
+    svc.stop();
+}
+
+#[test]
+fn the_close_call_ends_streams_a_player_left_open_and_the_engine_follows_soon() {
+    let t = tmp();
+    let seeder = seed(t.path(), "leftopen", &[("a.mkv", 12_000_000)], 19);
+    seeder.engine.set_limits(0, 500_000);
+    let grace = Duration::from_secs(2);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![seeder.addr], grace, ..options() });
+    let hash = hash_of(&seeder);
+    let (_, v) = api.resolve(&hash, 0);
+    let url = v["url"].as_str().unwrap().to_string();
+    let port = svc.engine().unwrap().listen_port().unwrap();
+    // a player that left without closing its connection (a read blocked on a part that never came):
+    // the request stays open on its side and nobody reads the body
+    let _left_open = api.open(&url, None);
+    wait_until(10, "the stream to be open", || svc.open_streams() == 1);
+    let closed_at = Instant::now();
+    api.post("/close", "{}");
+    wait_until(3, "the open stream to end", || svc.open_streams() == 0);
+    wait_until(20, "the engine to be fully stopped", || svc.engine().is_none() && !port_open(port));
+    let took = closed_at.elapsed();
+    eprintln!("MEASURE last stream closed to fully stopped: {took:?}");
+    assert!(took < grace + Duration::from_secs(4), "too slow to go quiet: {took:?}");
+    svc.stop();
+}
