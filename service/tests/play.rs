@@ -1,0 +1,452 @@
+//! Playing through the service: resolve, stream, stats, close, idle, store. A seeder engine on
+//! this computer stands in for the people sharing; nothing leaves the machine.
+
+mod common;
+
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use common::*;
+use holo_torrentio_engine::Engine;
+use holo_torrentio_service::{Options, Service};
+
+#[test]
+fn resolve_answers_a_stream_address_with_the_secret() {
+    let t = tmp();
+    let seeder = two_files(t.path());
+    let (svc, line, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+
+    let (a, b) = (idx(&seeder, "a.mkv"), idx(&seeder, "b.mkv"));
+    let (status, v) = api.resolve(&hash, a as i64);
+    assert_eq!(status, 200, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    let prefix = format!("http://127.0.0.1:{}/{}/stream/{hash}/{a}/", line.port, line.secret);
+    assert!(url.starts_with(&prefix), "{url}");
+    assert!(url.ends_with("a.mkv"), "{url}");
+    assert_eq!(v["token"], format!("tio|{hash}|{a}"));
+    assert_eq!(v["bytes"], MB30 as u64);
+    assert_eq!(v["headers"], serde_json::json!({}));
+
+    // the address plays: a range from the middle comes back as the right bytes
+    let resp = api.open(&url, Some("bytes=10000000-10065535"));
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.headers()["content-range"], "bytes 10000000-10065535/30000000");
+    assert_eq!(resp.headers()["content-type"], "video/x-matroska");
+    assert_eq!(resp.headers()["accept-ranges"], "bytes");
+    assert!(api.body(resp)[..] == data(&seeder, "a.mkv")[10_000_000..10_065_536]);
+    // without a range: 200 and the whole length is promised
+    let resp = api.open(&url, None);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-length"], "30000000");
+    drop(resp);
+
+    // the other file was never chosen, so it is not served; neither is a wrong secret
+    let (s, _) = api.get(&format!("/stream/{hash}/{b}/b.mkv"));
+    assert_eq!(s, 404);
+    let wrong = url.replace(&line.secret, &"0".repeat(32));
+    let resp = api.open(&wrong, None);
+    assert_eq!(resp.status(), 404);
+    assert!(api.body(resp).is_empty());
+    // a token that is not ours is refused in plain words
+    for bad in ["", "tio|zz|0", "x|0123456789012345678901234567890123456789|0", "tio|0123456789012345678901234567890123456789|-2"] {
+        let (s, v) = api.post("/resolve", &format!(r#"{{"token":"{bad}"}}"#));
+        assert_eq!(s, 400, "{bad}: {v}");
+        assert!(v["error"].as_str().is_some());
+    }
+    svc.stop();
+}
+
+#[test]
+fn only_the_chosen_file_downloads() {
+    let t = tmp();
+    let seeder = two_files(t.path());
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (a, b) = (idx(&seeder, "a.mkv"), idx(&seeder, "b.mkv"));
+    let (status, v) = api.resolve(&hash, b as i64);
+    assert_eq!(status, 200, "{v}");
+    assert!(v["url"].as_str().unwrap().ends_with("b.mkv"), "{v}");
+    // nothing is downloaded before a file is chosen, and the other one stays out
+    let body = api.body(api.open(v["url"].as_str().unwrap(), None));
+    assert!(body == data(&seeder, "b.mkv"), "b.mkv bytes differ");
+    wait_until(20, "b.mkv to be complete on disk", || {
+        let (done, size) = file_done(&svc, &hash, b);
+        done == size
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let (a_done, a_size) = file_done(&svc, &hash, a);
+    eprintln!("a.mkv downloaded {a_done} of {a_size}");
+    assert!(a_done < a_size, "a.mkv was downloaded too");
+    assert!(a_done < a_size / 10, "a.mkv was mostly downloaded: {a_done}");
+    svc.stop();
+}
+
+#[test]
+fn file_minus_one_plays_the_largest_video() {
+    let t = tmp();
+    // a smaller video, a bigger video, and a bigger file that is not a video
+    let seeder = seed(t.path(), "season", &[("e1.mkv", 10_000_000), ("e2.mp4", 20_000_000), ("extras.zip", 25_000_000)], 3);
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (status, v) = api.resolve(&hash, -1);
+    assert_eq!(status, 200, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    let e2 = idx(&seeder, "e2.mp4");
+    assert!(url.contains(&format!("/stream/{hash}/{e2}/")) && url.ends_with("e2.mp4"), "{url}");
+    assert_eq!(v["bytes"], 20_000_000u64);
+    let resp = api.open(&url, Some("bytes=0-99999"));
+    assert_eq!(resp.headers()["content-type"], "video/mp4");
+    assert!(api.body(resp)[..] == data(&seeder, "e2.mp4")[..100_000]);
+    // only that file is wanted
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(file_done(&svc, &hash, idx(&seeder, "e1.mkv")).0 < 10_000_000);
+    assert!(file_done(&svc, &hash, idx(&seeder, "extras.zip")).0 < 25_000_000 / 10);
+    svc.stop();
+}
+
+#[test]
+fn stats_report_sharers_and_bytes() {
+    let t = tmp();
+    let seeder = two_files(t.path());
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    // a version nobody asked for
+    let (_, v) = api.get(&format!("/stats?hash={}", "ab".repeat(20)));
+    assert_eq!(v["state"], "error");
+    assert_eq!(api.get("/stats?hash=nothex").0, 400);
+
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, idx(&seeder, "a.mkv") as i64);
+    let url = v["url"].as_str().unwrap().to_string();
+    // reading a little keeps the first part flowing
+    let resp = api.open(&url, Some("bytes=0-4999999"));
+    let _ = api.body(resp);
+    wait_until(20, "state ready", || api.stats(&hash)["state"] == "ready");
+    let s = api.stats(&hash);
+    assert_eq!(s["file_bytes"], MB30 as u64);
+    assert!(s["have_bytes"].as_u64().unwrap() >= 2_000_000, "{s}");
+    assert!(s["sharers"].as_u64().unwrap() >= 1, "{s}");
+    assert_eq!(s["error"], "");
+    assert!(s["waited_ms"].as_u64().unwrap() < 20_000);
+    for key in ["down_bps", "up_bps", "waited_ms"] {
+        assert!(s[key].is_u64(), "{key} missing in {s}");
+    }
+    let waited = s["waited_ms"].clone();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(api.stats(&hash)["waited_ms"], waited, "the wait stops counting once ready");
+    svc.stop();
+}
+
+#[test]
+fn close_pauses_every_torrent_and_sharing_stops() {
+    let t = tmp();
+    let seeder = seed(t.path(), "one", &[("a.mkv", MB30)], 5);
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, 0);
+    assert!(api.body(api.open(v["url"].as_str().unwrap(), None)) == seeder.files[0].1);
+    wait_until(20, "the whole file on disk", || {
+        let (d, s) = file_done(&svc, &hash, 0);
+        d == s
+    });
+    // someone else takes it from us, slowly
+    let leech = Engine::start(engine_config(&t.path().join("leech"), &t.path().join("leech-state"), 1_500_000)).unwrap();
+    let port = svc.engine().unwrap().listen_port().unwrap();
+    let added = leech.add_bytes_with_peer(&seeder.torrent, SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+    wait_until(20, "sharing to start", || api.stats(&hash)["up_bps"].as_u64().unwrap() > 0);
+    let before = leech.stats().iter().find(|s| s.id == added.id).unwrap().done;
+    assert!(before > 0);
+
+    let (status, _) = api.post("/close", "");
+    assert_eq!(status, 200);
+    assert!(svc.torrents().iter().all(|s| s.state == "paused"), "{:?}", svc.torrents().iter().map(|s| &s.state).collect::<Vec<_>>());
+    wait_until(5, "up_bps to reach 0", || api.stats(&hash)["up_bps"] == 0);
+    // what the other side holds stops growing
+    std::thread::sleep(Duration::from_millis(500));
+    let a = leech.stats().iter().find(|s| s.id == added.id).unwrap().done;
+    std::thread::sleep(Duration::from_millis(1500));
+    let b = leech.stats().iter().find(|s| s.id == added.id).unwrap().done;
+    assert_eq!(a, b, "the leech kept receiving after close");
+    assert!(b < MB30 as u64, "the leech finished before the close took hold, test too slow to prove anything");
+    svc.stop();
+    leech.stop();
+}
+
+#[test]
+fn no_reader_for_a_minute_pauses_too() {
+    let t = tmp();
+    let seeder = seed(t.path(), "idle", &[("a.mkv", MB30)], 7);
+    // the minute is one second here
+    let (svc, _, api) = start(&t.path().join("data"), Options { idle: Duration::from_secs(1), ..options() });
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, 0);
+    let url = v["url"].as_str().unwrap().to_string();
+    let all_paused = |svc: &Service| svc.torrents().iter().all(|s| s.state == "paused");
+
+    // while a stream is open nothing is paused, however long it is quiet
+    let held = api.open(&url, None);
+    assert_eq!(held.status(), 200);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!all_paused(&svc), "paused under an open stream");
+    // closing the stream starts the countdown
+    drop(held);
+    wait_until(8, "everything to pause after the stream closed", || all_paused(&svc));
+
+    // a player that comes back wakes it up and gets its bytes
+    let resp = api.open(&url, Some("bytes=5000000-5009999"));
+    assert_eq!(resp.status(), 206);
+    assert!(api.body(resp)[..] == seeder.files[0].1[5_000_000..5_010_000]);
+    assert!(!all_paused(&svc));
+    svc.stop();
+}
+
+#[test]
+fn resolve_evicts_old_files_over_the_limit_but_not_the_playing_one() {
+    let t = tmp();
+    let a = seed(t.path(), "packa", &[("a.mkv", MB30)], 11);
+    let b = seed(t.path(), "packb", &[("b.mkv", MB30)], 13);
+    let data = t.path().join("data");
+    let (svc, _, api) = start(&data, options());
+    let (s, v) = api.post("/settings", r#"{"store_limit_bytes":40000000}"#);
+    assert_eq!(s, 200, "{v}");
+
+    // A is watched first and nothing holds it open
+    let ha = svc.add_local(&a.torrent, a.addr);
+    let (_, va) = api.resolve(&ha, 0);
+    assert!(api.body(api.open(va["url"].as_str().unwrap(), None)) == a.files[0].1);
+    wait_until(20, "A complete on disk", || {
+        let (d, s) = file_done(&svc, &ha, 0);
+        d == s
+    });
+    let a_file: PathBuf = data.join("store").join(&ha).join("a.mkv");
+    assert!(a_file.exists());
+    std::thread::sleep(Duration::from_millis(20));
+    let hb = svc.add_local(&b.torrent, b.addr);
+    let (s, vb) = api.resolve(&hb, 0);
+    assert_eq!(s, 200, "{vb}");
+    // 60 MB kept against a 40 MB limit: the oldest goes, the new one stays
+    assert!(svc.torrents().iter().all(|s| s.info_hash != ha), "A is still in the engine");
+    assert!(svc.torrents().iter().any(|s| s.info_hash == hb));
+    assert!(!a_file.exists(), "A's file is still on disk");
+    let index = std::fs::read_to_string(data.join("store.json")).unwrap();
+    assert!(index.contains(&hb) && !index.contains(&ha), "{index}");
+
+    // Now B is open in a player; A comes back and is resolved: B must survive although the store is over
+    let held = api.open(vb["url"].as_str().unwrap(), None);
+    assert_eq!(held.status(), 200);
+    let ha2 = svc.add_local(&a.torrent, a.addr);
+    assert_eq!(ha2, ha);
+    let (s, v) = api.resolve(&ha, 0);
+    assert_eq!(s, 200, "{v}");
+    assert!(svc.torrents().iter().any(|s| s.info_hash == hb), "the playing file was evicted");
+    assert!(svc.torrents().iter().any(|s| s.info_hash == ha), "the one just asked for was evicted");
+    drop(held);
+    svc.stop();
+}
+
+#[test]
+fn a_second_resolve_of_a_kept_file_reuses_what_is_on_disk() {
+    let t = tmp();
+    let seeder = seed(t.path(), "keep", &[("a.mkv", MB30)], 17);
+    let data = t.path().join("data");
+    let (svc, _, api) = start(&data, options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, 0);
+    assert!(api.body(api.open(v["url"].as_str().unwrap(), None)) == seeder.files[0].1);
+    wait_until(20, "the file complete", || {
+        let (d, s) = file_done(&svc, &hash, 0);
+        d == s
+    });
+    let uploaded = || seeder.engine.stats()[0].uploaded;
+    std::thread::sleep(Duration::from_millis(300));
+    let first = uploaded();
+    assert!(first >= MB30 as u64, "the seeder gave {first}");
+
+    // asked again in the same run, then after a restart with no seeder address handed in
+    let (s, _) = api.resolve(&hash, 0);
+    assert_eq!(s, 200);
+    svc.stop();
+    let (svc, _, api) = start(&data, options());
+    let (s, v) = api.resolve(&hash, 0);
+    assert_eq!(s, 200, "{v}");
+    let stats = api.stats(&hash);
+    assert_eq!(stats["have_bytes"], MB30 as u64, "{stats}");
+    assert_eq!(stats["state"], "ready");
+    let resp = api.open(v["url"].as_str().unwrap(), Some("bytes=29000000-29999999"));
+    assert!(api.body(resp)[..] == seeder.files[0].1[29_000_000..]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(uploaded(), first, "bytes were fetched again");
+    svc.stop();
+}
+
+#[test]
+fn the_upload_limit_reaches_the_engine() {
+    let t = tmp();
+    let seeder = seed(t.path(), "lim", &[("a.mkv", 5_000_000)], 19);
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    // set before the engine exists: it starts with it
+    let (s, _) = api.post("/settings", r#"{"up_limit_bps":123456}"#);
+    assert_eq!(s, 200);
+    assert!(svc.engine().is_none(), "the engine must not start before the first play");
+    svc.add_local(&seeder.torrent, seeder.addr);
+    assert_eq!(svc.engine().unwrap().limits(), (0, 123_456));
+    // changed while it runs
+    let (s, _) = api.post("/settings", r#"{"up_limit_bps":7777}"#);
+    assert_eq!(s, 200);
+    assert_eq!(svc.engine().unwrap().limits(), (0, 7_777));
+    api.post("/settings", r#"{"up_limit_bps":0}"#);
+    assert_eq!(svc.engine().unwrap().limits(), (0, 0));
+    svc.stop();
+}
+
+#[test]
+fn a_resolve_with_nobody_sharing_says_so() {
+    let t = tmp();
+    // the one peer it tries is a port nobody listens on
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let (svc, _, api) =
+        start(&t.path().join("data"), Options { resolve_wait: Duration::from_secs(2), magnet_peers: vec![dead], ..options() });
+    let hash = "cd".repeat(20);
+    let started = Instant::now();
+    let h = hash.clone();
+    let seen = std::thread::scope(|sc| {
+        let worker = sc.spawn(|| api.resolve(&h, 0));
+        // while it waits, the stats say it is still finding people
+        let mut seen = Vec::new();
+        while !worker.is_finished() {
+            seen.push(api.stats(&hash)["state"].as_str().unwrap().to_string());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (status, v) = worker.join().unwrap();
+        assert_eq!(status, 504, "{v}");
+        assert_eq!(v["error"], "Nobody is sharing this version right now. Pick another one.");
+        seen
+    });
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(10), "{took:?}");
+    assert!(seen.iter().any(|s| s == "finding"), "{seen:?}");
+    let after = api.stats(&hash);
+    assert_eq!(after["state"], "error");
+    assert_eq!(after["error"], "Nobody is sharing this version right now. Pick another one.");
+    svc.stop();
+}
+
+#[test]
+fn a_magnet_resolves_through_a_known_peer_and_plays() {
+    let t = tmp();
+    let seeder = two_files(t.path());
+    // the add-on is never told about the torrent: it has only the hash, as from the app
+    let hash = {
+        let h = seeder.engine.stats()[0].info_hash.clone();
+        assert_eq!(h.len(), 40);
+        h
+    };
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: vec![seeder.addr], ..options() });
+    assert!(svc.torrents().is_empty());
+    let (s, v) = api.resolve(&hash, -1);
+    assert_eq!(s, 200, "{v}");
+    assert!(v["url"].as_str().unwrap().ends_with(".mkv"));
+    let resp = api.open(v["url"].as_str().unwrap(), Some("bytes=15000000-15099999"));
+    assert_eq!(resp.status(), 206);
+    let idx = if v["url"].as_str().unwrap().ends_with("a.mkv") { 0 } else { 1 };
+    assert!(api.body(resp)[..] == seeder.files[idx].1[15_000_000..15_100_000]);
+    svc.stop();
+}
+
+#[test]
+fn a_disk_without_room_answers_a_plain_error_before_any_download() {
+    let t = tmp();
+    let seeder = two_files(t.path());
+    // 100 MB free is not 30 MB plus 200 MB spare
+    let (svc, _, api) = start(&t.path().join("data"), Options { free_space: Some(100_000_000), ..options() });
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (s, v) = api.resolve(&hash, 0);
+    assert_eq!(s, 507, "{v}");
+    assert_eq!(v["error"], "Not enough free space: this version needs 30 MB");
+    std::thread::sleep(Duration::from_millis(500));
+    let all: u64 = svc.torrents().iter().flat_map(|s| s.files.iter()).map(|f| f.done).sum();
+    assert_eq!(all, 0, "bytes were downloaded");
+    let index = std::fs::read_to_string(t.path().join("data/store.json")).unwrap_or_default();
+    assert!(!index.contains(&hash), "a refused version must not be kept");
+    svc.stop();
+}
+
+#[test]
+fn ten_dropped_requests_through_the_service_leave_the_eleventh_working() {
+    let t = tmp();
+    let seeder = seed(t.path(), "drop", &[("a.mkv", 40_000_000)], 23);
+    let (svc, _, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, 0);
+    let url = v["url"].as_str().unwrap().to_string();
+    for _ in 0..10 {
+        let resp = api.open(&url, None);
+        assert_eq!(resp.status(), 200);
+        let mut resp = resp;
+        let first = api.rt.block_on(resp.chunk()).unwrap();
+        assert!(first.is_some());
+        drop(resp);
+    }
+    let t0 = Instant::now();
+    let resp = api.open(&url, Some("bytes=30000000-30000999"));
+    assert_eq!(resp.status(), 206);
+    assert!(api.body(resp)[..] == seeder.files[0].1[30_000_000..30_001_000]);
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    svc.stop();
+}
+
+#[test]
+fn stop_with_a_download_running_frees_both_ports() {
+    let t = tmp();
+    let seeder = seed(t.path(), "stopme", &[("a.mkv", MB30)], 29);
+    let (svc, line, api) = start(&t.path().join("data"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, 0);
+    let held = api.open(v["url"].as_str().unwrap(), None); // a player still attached
+    let engine_port = svc.engine().unwrap().listen_port().unwrap();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", engine_port)).is_ok());
+    let t0 = Instant::now();
+    svc.stop();
+    assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+    drop(held);
+    assert!(std::net::TcpStream::connect(("127.0.0.1", line.port)).is_err(), "interface port still open");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", engine_port)).is_err(), "torrent port still open");
+    // what was saved lets the next start keep the video
+    assert!(std::fs::read_to_string(t.path().join("data/store.json")).unwrap().contains(&hash));
+}
+
+#[test]
+fn a_kept_video_keeps_its_size_in_the_list_after_a_restart() {
+    let t = tmp();
+    let a = seed(t.path(), "packa", &[("a.mkv", MB30)], 21);
+    let b = seed(t.path(), "packb", &[("b.mkv", MB30)], 23);
+    let data = t.path().join("data");
+    let kept = |hash: &str| -> u64 {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("store.json")).unwrap()).unwrap();
+        v["kept"].as_array().unwrap().iter().find(|k| k["hash"] == hash).map(|k| k["bytes"].as_u64().unwrap()).unwrap_or(u64::MAX)
+    };
+    let (svc, _, api) = start(&data, options());
+    let ha = svc.add_local(&a.torrent, a.addr);
+    let (_, va) = api.resolve(&ha, 0);
+    assert!(api.body(api.open(va["url"].as_str().unwrap(), None)) == a.files[0].1);
+    wait_until(20, "A complete on disk", || {
+        let (d, s) = file_done(&svc, &ha, 0);
+        d == s
+    });
+    svc.stop();
+    assert_eq!(kept(&ha), MB30 as u64);
+
+    // after a restart A is back in the engine paused and says it has nothing; another resolve must not wipe A's size
+    let (svc, _, api) = start(&data, options());
+    let hb = svc.add_local(&b.torrent, b.addr);
+    let (s, v) = api.resolve(&hb, 0);
+    assert_eq!(s, 200, "{v}");
+    svc.stop();
+    assert_eq!(kept(&ha), MB30 as u64, "A's size was lost");
+}

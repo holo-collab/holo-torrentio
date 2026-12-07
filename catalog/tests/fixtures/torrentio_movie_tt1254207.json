@@ -1,0 +1,355 @@
+{
+ "streams": [
+  {
+   "name": "Torrentio\n4k",
+   "title": "Big Buck Bunny (2008) 4 K-60 Fps Blender Animated Short x265\n👤 6 💾 7.1 GB ⚙️ EXT",
+   "infoHash": "f181e166e440b355ce73cc8b988f47ad7e8ea6ab",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|4k|x265",
+    "filename": "Big Buck Bunny (2008) 4K 60FPS Blender Animated Short - x265.mkv"
+   }
+  },
+  {
+   "name": "Torrentio\n4k",
+   "title": "Big Buck Bunny 4K WEB-DL 2160p (7K Bitrate) X265 AAR [UTR] (500MB)\n👤 0 💾 531.71 MB ⚙️ MagnetDL",
+   "infoHash": "69033cebd0f892bf7e9181b8002923936b9ac604",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|4k|WEB-DL|x265",
+    "filename": "Big.Buck.Bunny.4K.WEBDL.2160p.X265.AAR.UTR.mkv"
+   }
+  },
+  {
+   "name": "Torrentio\n4k",
+   "title": "Big Buck Bunny 4K UHD HFR 60fps FLAC WEBDL 2160p X264 ZMachine\n👤 0 💾 851.5 MB ⚙️ MagnetDL",
+   "infoHash": "72f242db89e763b6ce390f25d576195c2169b149",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|4k|WEB-DL|x264",
+    "filename": "Big.Buck.Bunny.4K.UHD.HFR.60fps.FLAC.WEBDL.2160p.X264_ZMachine.mkv"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big Buck Bunny 1080p 30fps\n👤 23 💾 263.34 MB ⚙️ MagnetDL",
+   "infoHash": "88594aaacbde40ef3e2510c47374ec0aa396c08e",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p",
+    "filename": "bbb_sunflower_1080p_30fps_normal.mp4"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Большой Бак / Большой Зай / Big Buck Bunny (2008) BDRip 1080p\n👤 4 💾 618.56 MB ⚙️ Rutor\n🇬🇧 / 🇷🇺",
+   "infoHash": "2f24d03eab998ca672b8c1ef567a184609236c02",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p|BDRip|x264",
+    "filename": "Big.Buck.Bunny.2008.x264.BDRip.1080p.mkv"
+   },
+   "sources": [
+    "tracker:http://retracker.local/announce",
+    "tracker:udp://opentor.org:2710",
+    "dht:2f24d03eab998ca672b8c1ef567a184609236c02",
+    "tracker:udp://tracker.opentrackr.org:1337/announce",
+    "tracker:udp://open.stealth.si:80/announce",
+    "tracker:udp://tracker.torrent.eu.org:451/announce",
+    "tracker:udp://open.demonii.com:1337/announce",
+    "tracker:udp://open.tracker.cl:1337/announce",
+    "tracker:udp://exodus.desync.com:6969/announce",
+    "tracker:udp://tracker.qu.ax:6969/announce",
+    "tracker:udp://tracker.corpscorp.online:80/announce",
+    "tracker:udp://tracker.ducks.party:1984/announce",
+    "tracker:udp://tracker.bittor.pw:1337/announce",
+    "tracker:udp://tracker-udp.gbitt.info:80/announce",
+    "tracker:udp://tracker.nyaa.vc:6969/announce",
+    "tracker:udp://tracker.tryhackx.org:6969/announce",
+    "tracker:udp://tracker.gmi.gd:6969/announce",
+    "tracker:udp://retracker01-msk-virt.corbina.net:80/announce",
+    "tracker:udp://explodie.org:6969/announce",
+    "tracker:http://tracker.renfei.net:8080/announce",
+    "tracker:http://tracker2.dler.org:80/announce",
+    "tracker:http://tracker.dler.org:6969/announce",
+    "tracker:http://tracker.dler.com:6969/announce",
+    "tracker:udp://opentor.net:6969",
+    "tracker:http://bt.t-ru.org/ann?magnet",
+    "tracker:http://bt2.t-ru.org/ann?magnet",
+    "tracker:http://bt3.t-ru.org/ann?magnet",
+    "tracker:http://bt4.t-ru.org/ann?magnet"
+   ]
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big buck Bunny [1080p - H264 - Aac 5.1] [Tntvillage]\n👤 4 💾 507.41 MB ⚙️ ThePirateBay",
+   "infoHash": "514ff0b2159607c35da3a64fe0a702ff6399c79e",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p|h264"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big.Buck.Bunny.1080p.Surround\n👤 4 💾 885.68 MB ⚙️ ThePirateBay",
+   "infoHash": "9ee38ecc0105ed61b0ef93a875325afe784b6fb5",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Большой Бак в 3Д / Big Buck Bunny 3D [2008 BDRemux 1080p] BD3D\n👤 3 💾 2.32 GB ⚙️ Rutracker\n🇬🇧 / 🇷🇺",
+   "infoHash": "832de964bd23bc899bdb057795abc29eaa7d992a",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p|BluRay REMUX"
+   },
+   "sources": [
+    "tracker:http://bt.t-ru.org/ann?magnet",
+    "dht:832de964bd23bc899bdb057795abc29eaa7d992a",
+    "tracker:udp://tracker.opentrackr.org:1337/announce",
+    "tracker:udp://open.stealth.si:80/announce",
+    "tracker:udp://tracker.torrent.eu.org:451/announce",
+    "tracker:udp://open.demonii.com:1337/announce",
+    "tracker:udp://open.tracker.cl:1337/announce",
+    "tracker:udp://exodus.desync.com:6969/announce",
+    "tracker:udp://tracker.qu.ax:6969/announce",
+    "tracker:udp://tracker.corpscorp.online:80/announce",
+    "tracker:udp://tracker.ducks.party:1984/announce",
+    "tracker:udp://tracker.bittor.pw:1337/announce",
+    "tracker:udp://tracker-udp.gbitt.info:80/announce",
+    "tracker:udp://tracker.nyaa.vc:6969/announce",
+    "tracker:udp://tracker.tryhackx.org:6969/announce",
+    "tracker:udp://tracker.gmi.gd:6969/announce",
+    "tracker:udp://retracker01-msk-virt.corbina.net:80/announce",
+    "tracker:udp://explodie.org:6969/announce",
+    "tracker:http://tracker.renfei.net:8080/announce",
+    "tracker:http://tracker2.dler.org:80/announce",
+    "tracker:http://tracker.dler.org:6969/announce",
+    "tracker:http://tracker.dler.com:6969/announce",
+    "tracker:udp://opentor.net:6969",
+    "tracker:http://bt2.t-ru.org/ann?magnet",
+    "tracker:http://bt3.t-ru.org/ann?magnet",
+    "tracker:http://bt4.t-ru.org/ann?magnet"
+   ]
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big Buck Bunny (2008) 1080p 60fps\n👤 1 💾 339.37 MB ⚙️ EXT",
+   "infoHash": "432657c77bc96e9aa558b059b207911b6e22412b",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p",
+    "filename": "bbb_sunflower_1080p_60fps_normal.mp4"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p 3D OU",
+   "title": "Анимационные 3Д короткометражки [1953—2017 BDRip 1080p] OverUnder / Вертикальная стереопара\nBig Buck Bunny.Rip by SeRoGa00.mkv\n👤 1 💾 856.01 MB ⚙️ Rutracker\n🇬🇧 / 🇷🇺",
+   "infoHash": "4b47961d4fdd82f3e789121f317f398166aa5944",
+   "fileIdx": 3,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p|BDRip",
+    "filename": "Big Buck Bunny.Rip by SeRoGa00.mkv"
+   },
+   "sources": [
+    "tracker:http://bt.t-ru.org/ann?magnet",
+    "dht:4b47961d4fdd82f3e789121f317f398166aa5944",
+    "tracker:udp://tracker.opentrackr.org:1337/announce",
+    "tracker:udp://open.stealth.si:80/announce",
+    "tracker:udp://tracker.torrent.eu.org:451/announce",
+    "tracker:udp://open.demonii.com:1337/announce",
+    "tracker:udp://open.tracker.cl:1337/announce",
+    "tracker:udp://exodus.desync.com:6969/announce",
+    "tracker:udp://tracker.qu.ax:6969/announce",
+    "tracker:udp://tracker.corpscorp.online:80/announce",
+    "tracker:udp://tracker.ducks.party:1984/announce",
+    "tracker:udp://tracker.bittor.pw:1337/announce",
+    "tracker:udp://tracker-udp.gbitt.info:80/announce",
+    "tracker:udp://tracker.nyaa.vc:6969/announce",
+    "tracker:udp://tracker.tryhackx.org:6969/announce",
+    "tracker:udp://tracker.gmi.gd:6969/announce",
+    "tracker:udp://retracker01-msk-virt.corbina.net:80/announce",
+    "tracker:udp://explodie.org:6969/announce",
+    "tracker:http://tracker.renfei.net:8080/announce",
+    "tracker:http://tracker2.dler.org:80/announce",
+    "tracker:http://tracker.dler.org:6969/announce",
+    "tracker:http://tracker.dler.com:6969/announce",
+    "tracker:udp://opentor.net:6969",
+    "tracker:http://bt2.t-ru.org/ann?magnet",
+    "tracker:http://bt3.t-ru.org/ann?magnet",
+    "tracker:http://bt4.t-ru.org/ann?magnet"
+   ]
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big Buck Bunny 3D (2008) [BRRip.1080p.x265 HEVC.AC3] [Dutch]\n👤 1 💾 263.37 MB ⚙️ MagnetDL\n🇳🇱",
+   "infoHash": "19118917dcc35bd8b81d88591288c1bf4b8c8e5e",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p|BRRip|hevc",
+    "filename": "Big Buck Bunny 3D (2008)-alE13.mkv"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p 3D HOU",
+   "title": "Большой Бак / Big Buck Bunny (2008) BDRip 1080p от Ash61 | 3D-Video | halfOU\n👤 0 💾 667.05 MB ⚙️ Rutor\n🇷🇺",
+   "infoHash": "796b8657636372a822bae19e4af9defabdffd476",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p|BDRip",
+    "filename": "BigBuckBunny(2008)3D-halfOU(Ash61).mkv"
+   },
+   "sources": [
+    "tracker:http://retracker.local/announce",
+    "tracker:udp://opentor.org:2710",
+    "dht:796b8657636372a822bae19e4af9defabdffd476",
+    "tracker:udp://tracker.opentrackr.org:1337/announce",
+    "tracker:udp://open.stealth.si:80/announce",
+    "tracker:udp://tracker.torrent.eu.org:451/announce",
+    "tracker:udp://open.demonii.com:1337/announce",
+    "tracker:udp://open.tracker.cl:1337/announce",
+    "tracker:udp://exodus.desync.com:6969/announce",
+    "tracker:udp://tracker.qu.ax:6969/announce",
+    "tracker:udp://tracker.corpscorp.online:80/announce",
+    "tracker:udp://tracker.ducks.party:1984/announce",
+    "tracker:udp://tracker.bittor.pw:1337/announce",
+    "tracker:udp://tracker-udp.gbitt.info:80/announce",
+    "tracker:udp://tracker.nyaa.vc:6969/announce",
+    "tracker:udp://tracker.tryhackx.org:6969/announce",
+    "tracker:udp://tracker.gmi.gd:6969/announce",
+    "tracker:udp://retracker01-msk-virt.corbina.net:80/announce",
+    "tracker:udp://explodie.org:6969/announce",
+    "tracker:http://tracker.renfei.net:8080/announce",
+    "tracker:http://tracker2.dler.org:80/announce",
+    "tracker:http://tracker.dler.org:6969/announce",
+    "tracker:http://tracker.dler.com:6969/announce",
+    "tracker:udp://opentor.net:6969",
+    "tracker:http://bt.t-ru.org/ann?magnet",
+    "tracker:http://bt2.t-ru.org/ann?magnet",
+    "tracker:http://bt3.t-ru.org/ann?magnet",
+    "tracker:http://bt4.t-ru.org/ann?magnet"
+   ]
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big Buck Bunny 1080p\n👤 0 💾 888.95 MB ⚙️ ThePirateBay",
+   "infoHash": "88b2c9fa7d3493b45130b2907d9ca31fdb8ea7b9",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big Buck Bunny (1080p).ogv\n👤 0 💾 866.82 MB ⚙️ ThePirateBay",
+   "infoHash": "e541adf64e5d10c0827579447948aefba651e4f4",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p"
+   }
+  },
+  {
+   "name": "Torrentio\n1080p",
+   "title": "Big Buck Bunny 1080p (x264 ac3)\n👤 0 💾 451.06 MB ⚙️ ThePirateBay",
+   "infoHash": "2e86074b4851b2b964a1d8db9fae2e7f0b763d03",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|1080p|x264"
+   }
+  },
+  {
+   "name": "Torrentio\n720p",
+   "title": "Big Buck Bunny 2008 720p BluRay x264-DON(No Rars)\n👤 9 💾 369.54 MB ⚙️ ThePirateBay",
+   "infoHash": "944a0251967aa4cfa96ca63617f874df03176a0e",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|720p|BluRay|x264"
+   }
+  },
+  {
+   "name": "Torrentio\n720p",
+   "title": "Big Buck Bunny (2008) BRRip 720p x264 -MitZep\n👤 6 💾 74.73 MB ⚙️ ThePirateBay",
+   "infoHash": "54dec3e7b1169fad5587d5a9e30fafa92097eab7",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|720p|BRRip|x264"
+   }
+  },
+  {
+   "name": "Torrentio\n720p",
+   "title": "Big Buck Bunny (2008) 720p Bluray nHD x264-NhaNc3\n👤 1 💾 209.37 MB ⚙️ ThePirateBay",
+   "infoHash": "a9df29de659e590a8ad3cb084407be38ec2ce4f2",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|720p|BluRay|x264"
+   }
+  },
+  {
+   "name": "Torrentio\n540p",
+   "title": "Big Buck Bunny [960x540]\n👤 0 💾 285.91 MB ⚙️ MagnetDL",
+   "infoHash": "955bdb18ac9553f6df07e2387e8c2785c6e3002d",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|540p",
+    "filename": "Big_Buck_Bunny.mkv"
+   }
+  },
+  {
+   "name": "Torrentio\nTeleSync",
+   "title": "Big bunny (2008) video ts\n👤 0 💾 440.33 MB ⚙️ ThePirateBay",
+   "infoHash": "97e36de9c7fa1b54652c24a750de1678a05ed4ef",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|TeleSync"
+   }
+  },
+  {
+   "name": "Torrentio\nWEB-DL 3D",
+   "title": "Большой Бак в 3Д / Big Buck Bunny 3D [2008 WEB-DLRip] Half OverUnder / Вертикальная анаморфная стереопара\n👤 3 💾 484.38 MB ⚙️ Rutracker\n🇷🇺",
+   "infoHash": "46d43b8d4279825232500eb9147eb9c5d0d1aa03",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "bingeGroup": "torrentio|WEB-DL",
+    "filename": "Big_Buck_Bunny_3D.avi"
+   },
+   "sources": [
+    "tracker:http://bt2.t-ru.org/ann?magnet",
+    "dht:46d43b8d4279825232500eb9147eb9c5d0d1aa03",
+    "tracker:udp://tracker.opentrackr.org:1337/announce",
+    "tracker:udp://open.stealth.si:80/announce",
+    "tracker:udp://tracker.torrent.eu.org:451/announce",
+    "tracker:udp://open.demonii.com:1337/announce",
+    "tracker:udp://open.tracker.cl:1337/announce",
+    "tracker:udp://exodus.desync.com:6969/announce",
+    "tracker:udp://tracker.qu.ax:6969/announce",
+    "tracker:udp://tracker.corpscorp.online:80/announce",
+    "tracker:udp://tracker.ducks.party:1984/announce",
+    "tracker:udp://tracker.bittor.pw:1337/announce",
+    "tracker:udp://tracker-udp.gbitt.info:80/announce",
+    "tracker:udp://tracker.nyaa.vc:6969/announce",
+    "tracker:udp://tracker.tryhackx.org:6969/announce",
+    "tracker:udp://tracker.gmi.gd:6969/announce",
+    "tracker:udp://retracker01-msk-virt.corbina.net:80/announce",
+    "tracker:udp://explodie.org:6969/announce",
+    "tracker:http://tracker.renfei.net:8080/announce",
+    "tracker:http://tracker2.dler.org:80/announce",
+    "tracker:http://tracker.dler.org:6969/announce",
+    "tracker:http://tracker.dler.com:6969/announce",
+    "tracker:udp://opentor.net:6969",
+    "tracker:http://bt.t-ru.org/ann?magnet",
+    "tracker:http://bt3.t-ru.org/ann?magnet",
+    "tracker:http://bt4.t-ru.org/ann?magnet"
+   ]
+  },
+  {
+   "name": "Torrentio\nDVDRip",
+   "title": "Big.Buck.Bunny.2008.DVDRip.XviD.AC3.SHORT\n👤 2 💾 149.45 MB ⚙️ ThePirateBay",
+   "infoHash": "d4bf35ebdca1ec5cc4f044483632bddeb0f0563d",
+   "behaviorHints": {
+    "bingeGroup": "torrentio|DVDRip|xvid"
+   }
+  },
+  {
+   "name": "Torrentio\n3D",
+   "title": "Big Bug Bunny Anaglyph 3D Video Animation: Cartoon Full HD Red Cyan Movie\n👤 0 💾 159.51 MB ⚙️ MagnetDL",
+   "infoHash": "33a905271605763963712696a22419c526ad787a",
+   "fileIdx": 0,
+   "behaviorHints": {
+    "filename": "Anaglyph 3D Video Animation - Cartoon Full HD Red Cyan Movie-e00N024D7Lg.mp4"
+   }
+  }
+ ]
+}

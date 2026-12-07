@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["engine", "service", "catalog"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+# Checking a 40 MB file in an unoptimised build is too slow for the tests
+[profile.dev.package."*"]
+opt-level = 2

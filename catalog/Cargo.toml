@@ -1,0 +1,19 @@
+[package]
+license = "MIT"
+name = "holo-torrentio-catalog"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "holo_torrentio_catalog"
+
+[dependencies]
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "charset"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-root-certs = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }
