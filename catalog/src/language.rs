@@ -60,29 +60,42 @@ struct Token {
     lower: String,
     /// Written in capitals (and has a letter).
     capitals: bool,
+    /// A plus sign stood right before it ("ENG+subs").
+    plus_before: bool,
 }
 
 fn tokens(text: &str) -> Vec<Token> {
     let mut out = Vec::new();
     let mut word = String::new();
-    let flush = |word: &mut String, out: &mut Vec<Token>| {
+    let mut plus = false;
+    let flush = |word: &mut String, out: &mut Vec<Token>, plus: &mut bool| {
         if !word.is_empty() {
-            out.push(Token { lower: word.to_lowercase(), capitals: word.chars().any(char::is_alphabetic) && !word.chars().any(char::is_lowercase) });
+            out.push(Token {
+                lower: word.to_lowercase(),
+                capitals: word.chars().any(char::is_alphabetic) && !word.chars().any(char::is_lowercase),
+                plus_before: *plus,
+            });
             word.clear();
+            *plus = false;
         }
     };
     for c in text.chars() {
         if c.is_alphanumeric() {
             word.push(c);
         } else {
-            flush(&mut word, &mut out);
+            flush(&mut word, &mut out, &mut plus);
+            if c == '+' {
+                plus = true;
+            } else if !c.is_whitespace() && c != '-' {
+                plus = false;
+            }
             // a closing bracket ends a run of subtitle languages: "[Napisy PL][Eng]"
             if c == ']' || c == '\n' {
-                out.push(Token { lower: c.to_string(), capitals: false });
+                out.push(Token { lower: c.to_string(), capitals: false, plus_before: false });
             }
         }
     }
-    flush(&mut word, &mut out);
+    flush(&mut word, &mut out, &mut plus);
     out
 }
 
@@ -183,10 +196,14 @@ pub fn language_marks(title: &str, filename: &str) -> LanguageMarks {
                 i = j;
                 continue;
             }
-            // "Eng Subs": the language just before is the subtitle language
-            if i > 0 && spoken_marks.last().is_some_and(|(at, _)| *at == i - 1) {
-                let (_, l) = spoken_marks.pop().unwrap();
-                subs.push(l);
+            // "Eng Subs", "nl subs": the language just before is the subtitle language (not after a plus: "ENG+subs")
+            if i > 0 && !t.plus_before {
+                let p = &toks[i - 1];
+                let lower_code = p.lower.len() == 2 && !matches!(p.lower.as_str(), "it" | "de") && SUB_RUN_TAGS.contains(&p.lower.as_str());
+                if let Some(l) = spoken(p, Some(t)).or(if lower_code { in_sub_run(p, Some(t)) } else { None }) {
+                    spoken_marks.retain(|(at, _)| *at != i - 1);
+                    subs.push(l);
+                }
             }
             i += 1;
             continue;
@@ -216,7 +233,12 @@ pub fn language_marks(title: &str, filename: &str) -> LanguageMarks {
             "dubbed" | "dub" | "dubbing" => dubbed = true,
             _ => {
                 // "engsub", "korsub": a language written into the sub word
-                let by_suffix = w.strip_suffix("subs").or_else(|| w.strip_suffix("sub")).filter(|p| !p.is_empty()).and_then(word_language);
+                let by_suffix = w
+                    .strip_suffix("subs")
+                    .or_else(|| w.strip_suffix("sub"))
+                    .filter(|p| !p.is_empty())
+                    .and_then(|p| word_language(p).or_else(|| (p.len() == 2).then(|| SUB_RUN_TAGS.iter().find(|c| **c == p).copied()).flatten()))
+                    .or_else(|| w.strip_prefix("subs").or_else(|| w.strip_prefix("sub")).filter(|r| r.len() >= 3).and_then(word_language));
                 if let Some(l) = by_suffix {
                     subs.push(l);
                 } else if let Some(l) = spoken(t, next) {
@@ -352,6 +374,39 @@ mod tests {
         ("Made Up Show 2008 FRENCH 720p HDTV\n👤 1 💾 2 GB ⚙️ X\n🇫🇷", "", &["fr"], &[], "single"),
         // a sub word right after another bracket does not take the next bracket's tag
         ("Made Up Film [Multi Audio & Sub][Eng] 1080p\n👤 1 💾 2 GB ⚙️ X\nMulti Audio / 🇬🇧", "", &["en"], &[], "multi"),
+        // subtitle wordings, both letter cases and both orders: a code beside the sub word is a subtitle language
+        ("Made Up Show S01 1080p nl subs\n👤 1 💾 2 GB ⚙️ X\n🇳🇱", "", &[], &["nl"], "unknown"),
+        ("Made Up Show S01 1080p NL Subs\n👤 1 💾 2 GB ⚙️ X\n🇳🇱", "", &[], &["nl"], "unknown"),
+        ("Made Up Show S01 1080p NL-Subs\n👤 1 💾 2 GB ⚙️ X", "", &[], &["nl"], "unknown"),
+        ("Made Up Show S01 1080p nl-subs\n👤 1 💾 2 GB ⚙️ X", "", &[], &["nl"], "unknown"),
+        ("Made Up Show S01 1080p subs nl\n👤 1 💾 2 GB ⚙️ X\n🇳🇱", "", &[], &["nl"], "unknown"),
+        ("Made Up Show S01 1080p SUBS NL\n👤 1 💾 2 GB ⚙️ X", "", &[], &["nl"], "unknown"),
+        ("Made Up Show S01 1080p ENG.Sub\n👤 1 💾 2 GB ⚙️ X", "", &[], &["en"], "unknown"),
+        ("Made Up Show S01 1080p eng.sub\n👤 1 💾 2 GB ⚙️ X", "", &[], &["en"], "unknown"),
+        ("Made Up Show S01 1080p Eng Subs\n👤 1 💾 2 GB ⚙️ X", "", &[], &["en"], "unknown"),
+        ("Made Up Show S01 1080p fr subs\n👤 1 💾 2 GB ⚙️ X", "", &[], &["fr"], "unknown"),
+        ("Made Up Show S01 1080p French subbed\n👤 1 💾 2 GB ⚙️ X", "", &[], &["fr"], "unknown"),
+        ("Made Up Show S01 1080p ENG+subs\n👤 1 💾 2 GB ⚙️ X", "", &["en"], &[], "single"),
+        ("Made Up Show S01 1080p ENG +subs\n👤 1 💾 2 GB ⚙️ X", "", &["en"], &[], "single"),
+        ("Made Up Show S01 1080p SUBFRENCH\n👤 1 💾 2 GB ⚙️ X", "", &[], &["fr"], "unknown"),
+        ("Made Up Show S01 1080p SubFrench\n👤 1 💾 2 GB ⚙️ X", "", &[], &["fr"], "unknown"),
+        ("Made Up Show S01 1080p vostfr\n👤 1 💾 2 GB ⚙️ X", "", &[], &["fr"], "unknown"),
+        ("Made Up Show S01 1080p ESub\n👤 1 💾 2 GB ⚙️ X", "", &[], &["en"], "unknown"),
+        ("Made Up Show S01 1080p esubs\n👤 1 💾 2 GB ⚙️ X", "", &[], &["en"], "unknown"),
+        ("Made Up Show S01 1080p Multi-Subs\n👤 1 💾 2 GB ⚙️ X", "", &[], &[], "unknown"),
+        ("Made Up Show S01 1080p Multi Sub\n👤 1 💾 2 GB ⚙️ X", "", &[], &[], "unknown"),
+        ("Made Up Show S01 1080p multi sub\n👤 1 💾 2 GB ⚙️ X\n🇳🇱", "", &[], &["nl"], "unknown"),
+        // audio then a lower-case subtitle code
+        ("Made Up Show S01 1080p KOR nl subs\n👤 1 💾 2 GB ⚙️ X", "", &["ko"], &["nl"], "single"),
+        // a code inside a longer word is neither spoken nor subtitle
+        ("Made Up Show S01 1080p snl subs\n👤 1 💾 2 GB ⚙️ X", "", &[], &[], "unknown"),
+        ("Made Up Show S01 1080p subsnl\n👤 1 💾 2 GB ⚙️ X", "", &[], &[], "unknown"),
+        ("Made Up Show S01 1080p unsubs\n👤 1 💾 2 GB ⚙️ X", "", &[], &[], "unknown"),
+        ("Made Up Show S01 1080p nlsubs\n👤 1 💾 2 GB ⚙️ X", "", &[], &["nl"], "unknown"),
+        // common English words in lower case are not codes, even beside a sub word
+        ("Made Up Show S01 1080p watch it subs\n👤 1 💾 2 GB ⚙️ X", "", &[], &[], "unknown"),
+        // several languages
+        ("Made Up Show S01 1080p subs nl fr de\n👤 1 💾 2 GB ⚙️ X", "", &[], &["de", "fr", "nl"], "unknown"),
         // several languages from a list of tags in the name
         ("Made Up Film 2021 Eng.Fre.Ger.Ita.Por.Spa.Pol.Hin.Jpn 1080p\n👤 1 💾 2 GB ⚙️ X\n🇬🇧 / 🇯🇵 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇫🇷 / 🇩🇪 / 🇮🇳 / 🇵🇱", "", &["de", "en", "es", "fr", "hi", "it", "ja", "pl", "pt"], &[], "multi"),
         // capitals only for the two-letter tags
