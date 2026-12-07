@@ -15,8 +15,9 @@ use std::{
 
 use anyhow::Context;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, CreateTorrentOptions, DhtSessionConfig, ListenerMode,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, CreateTorrentOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, PeerConnectionOptions, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStatsState,
     api::TorrentIdOrHash, dht::DhtPersistenceConfig, limits::LimitsConfig, spawn_utils::BlockingSpawner,
 };
 use serde::Serialize;
@@ -101,6 +102,12 @@ pub const GAVE_UP: &str = "gave up waiting for the torrent's details";
 /// How long choosing files waits for a new torrent's check of the disk.
 const INIT_WAIT: Duration = Duration::from_secs(120);
 
+/// How many people one torrent connects to (or tries to) at the same time.
+const PEER_LIMIT: usize = 512;
+
+/// How long a try to connect to one person waits for an answer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn limit(bps: u32) -> Option<NonZeroU32> {
     NonZeroU32::new(bps)
 }
@@ -132,6 +139,14 @@ impl Engine {
             listen: Some(ListenerOptions {
                 mode: ListenerMode::TcpAndUtp,
                 listen_addr: (Ipv6Addr::UNSPECIFIED, cfg.port).into(),
+                ..Default::default()
+            }),
+            // A tracker's list holds many addresses that never answer; each one holds a place until
+            // its connect gives up. With the library's defaults (128 places, 10 s) the sharers that
+            // do answer queue behind them for ten seconds.
+            peer_limit: Some(PEER_LIMIT),
+            connect: Some(ConnectionOptions {
+                peer_opts: Some(PeerConnectionOptions { connect_timeout: Some(CONNECT_TIMEOUT), ..Default::default() }),
                 ..Default::default()
             }),
             ratelimits: LimitsConfig { upload_bps: limit(cfg.up_limit), download_bps: limit(cfg.down_limit) },

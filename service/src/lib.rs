@@ -140,6 +140,16 @@ pub(crate) struct Inner {
     pub blocked_paused: Mutex<Vec<String>>,
 }
 
+static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// With HOLO_TIO_TRACE set, prints a line with the time since the program started, to see where
+/// the waiting goes. Silent otherwise.
+pub(crate) fn trace(what: &str) {
+    if std::env::var_os("HOLO_TIO_TRACE").is_some() {
+        eprintln!("[trace +{:>6} ms] {what}", T0.get_or_init(Instant::now).elapsed().as_millis());
+    }
+}
+
 pub(crate) fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -197,7 +207,9 @@ impl Inner {
         cfg.dht = self.opts.network;
         cfg.trackers = self.opts.network;
         cfg.hash_folders = true;
+        trace("engine starting");
         let e = Arc::new(Engine::start(cfg)?);
+        trace("engine started");
         // torrents brought back from the last run wait until a version is asked for
         for s in e.stats() {
             let _ = e.pause(s.id);
@@ -255,6 +267,7 @@ impl Service {
     }
 
     pub fn start_with(data: PathBuf, opts: Options) -> anyhow::Result<(Service, StartLine)> {
+        T0.get_or_init(Instant::now);
         std::fs::create_dir_all(&data)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("holo-torrentio").enable_all().build()?;
         let fetch = match opts.fetch.clone() {
@@ -301,6 +314,7 @@ impl Service {
             let _ = axum::serve(listener, app).with_graceful_shutdown(token.cancelled_owned()).await;
         });
         rt.spawn(routes::idle_watch(inner.clone()));
+        trace("service answers");
         let line = StartLine { port: addr.port(), secret, version: env!("CARGO_PKG_VERSION").to_string() };
         Ok((Service { inner, rt: Some(rt) }, line))
     }

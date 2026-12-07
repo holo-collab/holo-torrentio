@@ -450,3 +450,100 @@ fn a_kept_video_keeps_its_size_in_the_list_after_a_restart() {
     svc.stop();
     assert_eq!(kept(&ha), MB30 as u64, "A's size was lost");
 }
+
+#[test]
+fn stats_say_what_the_wait_is_for() {
+    let t = tmp();
+    // nobody answers: the whole wait is "getting the file list"
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let (svc, _, api) = start(&t.path().join("data-a"), Options { resolve_wait: Duration::from_secs(2), magnet_peers: vec![dead], ..options() });
+    let hash = "cd".repeat(20);
+    let h = hash.clone();
+    let seen = std::thread::scope(|sc| {
+        let worker = sc.spawn(|| api.resolve(&h, 0));
+        let mut seen = Vec::new();
+        while !worker.is_finished() {
+            seen.push(api.stats(&hash)["stage"].as_str().unwrap_or("MISSING").to_string());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        worker.join().unwrap();
+        seen
+    });
+    assert!(seen.iter().any(|s| s == "getting file list"), "{seen:?}");
+    assert_eq!(api.stats(&hash)["stage"], "", "a failed resolve has no stage");
+    svc.stop();
+
+    // a seeder: once the first bytes are in, the stage is "receiving"
+    let seeder = two_files(t.path());
+    let (svc, _, api) = start(&t.path().join("data-b"), options());
+    let hash = svc.add_local(&seeder.torrent, seeder.addr);
+    let (_, v) = api.resolve(&hash, idx(&seeder, "a.mkv") as i64);
+    let url = v["url"].as_str().unwrap().to_string();
+    let resp = api.open(&url, Some("bytes=0-4999999"));
+    let _ = api.body(resp);
+    wait_until(20, "stage receiving", || api.stats(&hash)["stage"] == "receiving");
+    svc.stop();
+}
+
+#[test]
+fn warming_up_starts_the_engine_early_but_never_on_mobile_data() {
+    let t = tmp();
+    let (svc, _, api) = start(&t.path().join("data-a"), options());
+    assert!(svc.engine().is_none());
+    let (s, v) = api.post("/warmup", "{}");
+    assert_eq!((s, &v["warm"]), (200, &serde_json::json!(true)), "{v}");
+    wait_until(10, "the engine to start", || svc.engine().is_some());
+    svc.stop();
+
+    // the app says the connection is not metered once at start: that alone warms it up
+    let (svc, _, api) = start(&t.path().join("data-b"), options());
+    api.post("/network", r#"{"metered":false}"#);
+    wait_until(10, "the engine to start after the network call", || svc.engine().is_some());
+    svc.stop();
+
+    // on mobile data with the setting off nothing may start
+    let (svc, _, api) = start(&t.path().join("data-c"), options());
+    api.post("/network", r#"{"metered":true}"#);
+    let (s, v) = api.post("/warmup", "{}");
+    assert_eq!((s, &v["warm"], &v["blocked"]), (200, &serde_json::json!(false), &serde_json::json!(true)), "{v}");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(svc.engine().is_none(), "no torrent part may start on mobile data");
+    // allowing mobile data later is the person's choice; the next resolve or warm-up starts it
+    api.post("/settings", r#"{"mobile_data":true}"#);
+    assert_eq!(api.post("/warmup", "{}").1["warm"], serde_json::json!(true));
+    wait_until(10, "the engine to start once allowed", || svc.engine().is_some());
+    svc.stop();
+}
+
+#[test]
+fn an_address_that_never_answers_is_given_up_on_after_a_few_seconds() {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    let t = tmp();
+    let seeder = two_files(t.path());
+    // One listener whose waiting line is full: a connection to it just hangs, so every address
+    // 127.0.0.n:port behaves like a machine that never answers.
+    let hole = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = hole.local_addr().unwrap().port();
+    let mut filler = Vec::new();
+    for _ in 0..600 {
+        if let Ok(s) = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_millis(30)) {
+            filler.push(s);
+        }
+    }
+    // Asking for a torrent's details tries 128 addresses at a time: the real sharer is the 129th
+    // and starts only when one of the others gives up.
+    let mut peers: Vec<SocketAddr> = (2..=129u8).map(|n| SocketAddr::from(([127, 0, 0, n], port))).collect();
+    peers.push(seeder.addr);
+    let (svc, _, api) = start(&t.path().join("data"), Options { magnet_peers: peers, ..options() });
+    let hash = seeder.engine.stats()[0].info_hash.clone();
+    let started = Instant::now();
+    let (s, v) = api.resolve(&hash, -1);
+    let took = started.elapsed();
+    assert_eq!(s, 200, "{v}");
+    assert!(took < Duration::from_secs(8), "the real sharer waited for addresses that never answer: {took:?}");
+    drop(filler);
+    svc.stop();
+}

@@ -21,7 +21,7 @@ use holo_torrentio_engine::{Engine, GAVE_UP};
 use serde_json::{Value, json};
 
 use crate::{
-    Inner, Play, lk,
+    Inner, Play, lk, trace,
     settings::{Change, Settings},
     store::{self, to_evict},
     stream::serve_file,
@@ -48,6 +48,7 @@ pub(crate) fn router(inner: Arc<Inner>) -> Router {
         .route("/stats", get(stats))
         .route("/settings", get(settings_get).post(settings_post))
         .route("/network", post(network))
+        .route("/warmup", post(warmup))
         .route("/close", post(close))
         .route("/stop", post(stop))
         .fallback(not_found)
@@ -289,7 +290,28 @@ async fn network(State(i): S, body: Bytes) -> Response {
     if let Err(e) = blocking(move || inner.apply_block()).await {
         return e;
     }
+    // The app says this once at start: from here the people-finding network may begin, so a
+    // version picked a moment later does not wait for it.
+    warm_up(&i);
     ok(json!({ "metered": metered, "blocked": i.blocked() }))
+}
+
+/// Starts the torrent engine in the background (finding people takes a few seconds to get going),
+/// unless the connection is metered with mobile data off. Answers whether it was started.
+fn warm_up(i: &Arc<Inner>) -> bool {
+    if i.blocked() {
+        return false;
+    }
+    let inner = i.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        let _ = inner.engine();
+    }));
+    true
+}
+
+async fn warmup(State(i): S) -> Response {
+    let warm = warm_up(&i);
+    ok(json!({ "warm": warm, "blocked": i.blocked() }))
 }
 
 fn set_settings(i: &Inner, next: Settings) {
@@ -371,6 +393,7 @@ const MAX_PLAYS: usize = 100;
 fn do_resolve(i: &Arc<Inner>, hash: &str, file: i64) -> Result<Value, (StatusCode, String)> {
     let fail = |s: StatusCode, m: &str| (s, m.to_string());
     i.touch_activity();
+    trace("resolve begins");
     {
         // A second resolve of the same hash leaves the first's files served: a player may still read them.
         let open = lk(&i.open).clone();
@@ -401,8 +424,12 @@ fn do_resolve(i: &Arc<Inner>, hash: &str, file: i64) -> Result<Value, (StatusCod
             let sources = lk(&i.trackers).get(hash);
             let magnet = torrentio::magnet_plus(hash, &sources);
             *lk(&i.last_magnet) = Some(magnet.clone());
+            trace("magnet added, waiting for the file list");
             match engine.add_magnet_within(&magnet, i.opts.resolve_wait, true, &i.opts.magnet_peers) {
-                Ok(a) => a.id,
+                Ok(a) => {
+                    trace("file list known");
+                    a.id
+                }
                 Err(e) if e.to_string().contains(GAVE_UP) => return Err(fail(StatusCode::GATEWAY_TIMEOUT, NOBODY)),
                 Err(e) => return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not start this version: {e}"))),
             }
@@ -456,11 +483,14 @@ fn do_resolve(i: &Arc<Inner>, hash: &str, file: i64) -> Result<Value, (StatusCod
         return Err((StatusCode::INSUFFICIENT_STORAGE, m));
     }
 
+    trace("file chosen: selecting");
     engine.select_files(id, &[index]).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not choose the file: {e}")))?;
+    trace("selected");
     if engine.stats().into_iter().any(|s| s.id == id && s.state == "paused") {
         engine.resume(id).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not start the download: {e}")))?;
     }
     i.touch_activity();
+    trace("resolve answers");
     let peers = engine.stats().into_iter().find(|s| s.id == id).map(|s| s.peers).unwrap_or(0);
     Ok(json!({
         "token": format!("tio|{hash}|{file}"),
@@ -533,9 +563,12 @@ async fn stats(State(i): S, Query(q): Query<HashMap<String, String>>) -> Respons
     }
 }
 
+/// `stage` while the torrent's details are not known yet (finding people and asking them for the list).
+const STAGE_LIST: &str = "getting file list";
+
 fn stats_for(i: &Inner, hash: &str) -> Value {
     let line = |state: &str, error: &str, waited: u64| {
-        json!({"state": state, "down_bps": 0, "up_bps": 0, "sharers": 0, "have_bytes": 0, "file_bytes": 0, "waited_ms": waited, "since_last_byte_ms": 0, "error": error})
+        json!({"state": state, "stage": "", "down_bps": 0, "up_bps": 0, "sharers": 0, "have_bytes": 0, "file_bytes": 0, "waited_ms": waited, "since_last_byte_ms": 0, "error": error})
     };
     let Some(play) = lk(&i.plays).get(hash).cloned() else {
         return line("error", "This version is not being played.", 0);
@@ -548,7 +581,11 @@ fn stats_for(i: &Inner, hash: &str) -> Value {
         return line("error", e, waited);
     }
     let st = i.running_engine().and_then(|e| e.stats().into_iter().find(|s| s.info_hash == hash));
-    let Some(st) = st else { return line("finding", "", waited) };
+    let Some(st) = st else {
+        let mut v = line("finding", "", waited);
+        v["stage"] = json!(STAGE_LIST);
+        return v;
+    };
     if st.state == "error" {
         return line("error", st.error.as_deref().unwrap_or("The download failed."), waited);
     }
@@ -579,8 +616,19 @@ fn stats_for(i: &Inner, hash: &str) -> Value {
             _ => 0,
         }
     };
+    let stage = if play.file.is_none() {
+        STAGE_LIST
+    } else if size > 0 && have >= size {
+        "done"
+    } else if have > 0 {
+        "receiving"
+    } else if st.peers > 0 {
+        "connecting"
+    } else {
+        "finding sharers"
+    };
     json!({
-        "state": state, "down_bps": st.down_bps, "up_bps": st.up_bps, "sharers": st.peers,
+        "state": state, "stage": stage, "down_bps": st.down_bps, "up_bps": st.up_bps, "sharers": st.peers,
         "have_bytes": have, "file_bytes": size, "waited_ms": waited, "since_last_byte_ms": since, "error": "",
     })
 }
