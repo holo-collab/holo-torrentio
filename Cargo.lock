@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "holo-torrentio-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "holo-torrentio-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "librqbit",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "holo-torrentio-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
