@@ -21,7 +21,7 @@ use holo_torrentio_engine::{CANCELLED, Engine, GAVE_UP};
 use serde_json::{Value, json};
 
 use crate::{
-    Inner, Play, lk, trace,
+    Inner, Play, lk, sockets, trace, tracing,
     settings::{Change, Settings},
     store::{self, to_evict},
     stream::serve_file,
@@ -301,6 +301,7 @@ async fn network(State(i): S, body: Bytes) -> Response {
     if let Err(e) = applied {
         return e;
     }
+    trace(&format!("network metered={metered} blocked={}", i.blocked()));
     ok(json!({ "metered": metered, "blocked": i.blocked() }))
 }
 
@@ -411,7 +412,7 @@ const MAX_PLAYS: usize = 100;
 pub(crate) fn do_resolve(i: &Inner, hash: &str, file: i64) -> Result<Value, (StatusCode, String)> {
     let fail = |s: StatusCode, m: &str| (s, m.to_string());
     i.touch_activity();
-    trace("resolve begins");
+    trace(&format!("resolve begins {hash}"));
     {
         // A second resolve of the same hash leaves the first's files served: a player may still read them.
         let open = lk(&i.open).clone();
@@ -511,6 +512,7 @@ pub(crate) fn do_resolve(i: &Inner, hash: &str, file: i64) -> Result<Value, (Sta
     engine.select_files(id, &[index]).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not choose the file: {e}")))?;
     trace("selected");
     if engine.stats().into_iter().any(|s| s.id == id && s.state == "paused") {
+        trace(&format!("resume {hash} (resolve)"));
         engine.resume(id).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not start the download: {e}")))?;
     }
     i.touch_activity();
@@ -670,18 +672,21 @@ const RECEIVING_GRACE_MS: u64 = 5_000;
 struct StreamGuard {
     inner: Arc<Inner>,
     hash: String,
+    file: usize,
 }
 
 impl StreamGuard {
-    fn new(inner: Arc<Inner>, hash: &str) -> StreamGuard {
+    fn new(inner: Arc<Inner>, hash: &str, file: usize, range: &Option<String>) -> StreamGuard {
         *lk(&inner.open).entry(hash.to_string()).or_insert(0) += 1;
         inner.touch_activity();
-        StreamGuard { inner, hash: hash.to_string() }
+        trace(&format!("stream open {hash} file {file} {}", range.as_deref().unwrap_or("no range")));
+        StreamGuard { inner, hash: hash.to_string(), file }
     }
 }
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
+        trace(&format!("stream closed {} file {}", self.hash, self.file));
         {
             let mut open = lk(&self.inner.open);
             if let Some(n) = open.get_mut(&self.hash) {
@@ -730,6 +735,7 @@ async fn stream(State(i): S, Path((hash, file, _name)): Path<(String, usize, Str
         let st = st.ok_or_else(|| err(StatusCode::NOT_FOUND, "That video is not being played."))?;
         if st.state == "paused" {
             // the player came back after the add-on paused everything
+            trace(&format!("resume {h}"));
             engine.resume(st.id).map_err(|_| err(StatusCode::INTERNAL_SERVER_ERROR, SOMETHING_WRONG))?;
         }
         inner.touch_activity();
@@ -744,7 +750,7 @@ async fn stream(State(i): S, Path((hash, file, _name)): Path<(String, usize, Str
         Ok(Ok(x)) => x,
         Ok(Err(e)) | Err(e) => return e,
     };
-    let guard = StreamGuard::new(i.clone(), &hash);
+    let guard = StreamGuard::new(i.clone(), &hash, file, &range);
     pumped(i.clone(), hash, engine, id, file, range, guard).await
 }
 
@@ -931,6 +937,7 @@ async fn pumped(i: Arc<Inner>, hash: String, engine: Arc<Engine>, id: usize, fil
 
 async fn close(State(i): S) -> Response {
     let inner = i.clone();
+    trace(&format!("close call, streams open {}", i.open_total()));
     i.close_count.fetch_add(1, Ordering::SeqCst);
     i.closed.send_modify(|n| *n += 1);
     match blocking(move || {
@@ -961,11 +968,18 @@ async fn stop(State(i): S) -> Response {
 pub(crate) async fn idle_watch(i: Arc<Inner>) {
     let idle = i.opts.idle;
     let grace = i.opts.grace;
+    let mut ticks = 0u32;
     let tick = (idle / 4).min(grace / 3).clamp(Duration::from_millis(50), Duration::from_secs(1));
     loop {
         tokio::select! {
             _ = i.stop.cancelled() => return,
             _ = tokio::time::sleep(tick) => {}
+        }
+        if tracing() {
+            ticks += 1;
+            if ticks % 5 == 0 {
+                trace(&format!("sockets {}, engine {}, streams open {}", sockets(), i.running_engine().is_some(), i.open_total()));
+            }
         }
         if i.running_engine().is_none() {
             continue;

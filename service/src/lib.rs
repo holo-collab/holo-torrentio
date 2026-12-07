@@ -161,11 +161,48 @@ pub(crate) struct Inner {
 
 static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// With HOLO_TIO_TRACE set, prints a line with the time since the program started, to see where
-/// the waiting goes. Silent otherwise.
+/// Where the trace goes when it is on: `trace.log` in the data folder.
+static SINK: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// Turns the trace on when a file named `trace` sits in [data] (and off otherwise): lines then go to
+/// `trace.log` beside it, starting afresh when the old one has grown big. Nothing else changes.
+fn trace_switch(data: &std::path::Path) {
+    let on = data.join("trace").exists();
+    let file = on.then(|| {
+        let log = data.join("trace.log");
+        if std::fs::metadata(&log).map(|m| m.len() > 2_000_000).unwrap_or(false) {
+            let _ = std::fs::remove_file(&log);
+        }
+        std::fs::OpenOptions::new().create(true).append(true).open(log).ok()
+    });
+    *SINK.lock().unwrap_or_else(|e| e.into_inner()) = file.flatten();
+}
+
+/// Whether the trace file is on now.
+pub(crate) fn tracing() -> bool {
+    SINK.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
+/// Sockets this process holds open (all of the add-on's, since the add-on is the process or its library); 0 where unknown.
+pub(crate) fn sockets() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .map(|d| d.flatten().filter(|e| std::fs::read_link(e.path()).map(|l| l.to_string_lossy().starts_with("socket:")).unwrap_or(false)).count())
+        .unwrap_or(0)
+}
+
+/// A line with the time since the add-on started, in the trace file when the switch is on, and on
+/// standard error with HOLO_TIO_TRACE set. Only info-hashes, file indexes, byte ranges and counts
+/// are ever written (never a sharer's address or a title). Silent otherwise.
 pub(crate) fn trace(what: &str) {
+    let ms = T0.get_or_init(Instant::now).elapsed().as_millis();
+    {
+        use std::io::Write;
+        if let Some(f) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let _ = writeln!(f, "[+{ms} ms] {what}");
+        }
+    }
     if std::env::var_os("HOLO_TIO_TRACE").is_some() {
-        eprintln!("[trace +{:>6} ms] {what}", T0.get_or_init(Instant::now).elapsed().as_millis());
+        eprintln!("[trace +{:>6} ms] {what}", ms);
     }
 }
 
@@ -174,6 +211,11 @@ pub(crate) fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Inner {
+    /// Streams open now, all torrents together.
+    pub fn open_total(&self) -> usize {
+        lk(&self.open).values().sum()
+    }
+
     pub fn touch_activity(&self) {
         *lk(&self.last_activity) = Instant::now();
         self.paused_idle.store(false, Ordering::SeqCst);
@@ -222,6 +264,7 @@ impl Inner {
             }
             for s in engine.stats() {
                 if s.state == "paused" && hashes.contains(&s.info_hash) {
+                    trace(&format!("resume {}", s.info_hash));
                     let _ = engine.resume(s.id);
                 }
             }
@@ -277,6 +320,7 @@ impl Inner {
     /// Pauses every torrent: nobody can take anything from us any more.
     pub fn pause_all(&self) {
         let Some(engine) = self.running_engine() else { return };
+        trace("pause all");
         for s in engine.stats() {
             if s.state != "paused" {
                 let _ = engine.pause(s.id);
@@ -327,7 +371,7 @@ pub(crate) const BLOCKED: &str = "mobile data is not allowed";
 fn stop_engine(engine: Arc<Engine>) {
     // The engine owns a runtime, which must not be dropped from inside another one.
     let _ = std::thread::spawn(move || {
-        trace("engine stopping");
+        trace(&format!("engine stopping, sockets {}", sockets()));
         match Arc::try_unwrap(engine) {
             Ok(e) => e.stop(),
             // someone still holds it: stop the torrents; the last holder frees the rest
@@ -336,7 +380,7 @@ fn stop_engine(engine: Arc<Engine>) {
                 e.halt()
             }
         }
-        trace("engine stopped");
+        trace(&format!("engine stopped, sockets {}", sockets()));
     })
     .join();
 }
@@ -361,6 +405,7 @@ impl Service {
     pub fn start_with(data: PathBuf, opts: Options) -> anyhow::Result<(Service, StartLine)> {
         T0.get_or_init(Instant::now);
         std::fs::create_dir_all(&data)?;
+        trace_switch(&data);
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("holo-torrentio").enable_all().build()?;
         let fetch = match opts.fetch.clone() {
             Some(f) => f,
@@ -435,12 +480,15 @@ impl Service {
 
     fn end(&mut self) {
         let Some(rt) = self.rt.take() else { return };
+        trace("service stopping");
         let inner = self.inner.clone();
         // From a plain thread, so it also works when the caller is inside a runtime.
         let _ = std::thread::spawn(move || {
             inner.shutdown();
             inner.stop.cancel();
             rt.shutdown_timeout(Duration::from_secs(5));
+            trace("service stopped");
+            *SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
         })
         .join();
     }
