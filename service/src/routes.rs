@@ -426,7 +426,7 @@ pub(crate) fn do_resolve(i: &Inner, hash: &str, file: i64) -> Result<Value, (Sta
         prune_plays(&mut plays, hash, &open, MAX_PLAYS);
     }
     let engine = i.engine().map_err(|e| {
-        if i.blocked() { fail(StatusCode::CONFLICT, METERED) } else { fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("The torrent part could not start: {e}")) }
+        if i.blocked() { fail(StatusCode::CONFLICT, METERED) } else { fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("The torrent part could not start: {e:#}")) }
     })?;
 
     let mut known = find_id(&engine, hash);
@@ -456,7 +456,7 @@ pub(crate) fn do_resolve(i: &Inner, hash: &str, file: i64) -> Result<Value, (Sta
                 }
                 Err(e) if e.to_string().contains(CANCELLED) => return Err(fail(StatusCode::CONFLICT, "The player was closed.")),
                 Err(e) if e.to_string().contains(GAVE_UP) => return Err(fail(StatusCode::GATEWAY_TIMEOUT, NOBODY)),
-                Err(e) => return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not start this version: {e}"))),
+                Err(e) => return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not start this version: {e:#}"))),
             }
         }
     };

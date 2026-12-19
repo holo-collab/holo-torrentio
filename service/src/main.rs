@@ -21,7 +21,7 @@ fn main() {
     let (service, line) = match holo_torrentio_service::Service::start(data) {
         Ok(x) => x,
         Err(e) => {
-            println!("{}", serde_json::json!({ "error": format!("The add-on could not start: {e}") }));
+            println!("{}", serde_json::json!({ "error": format!("The add-on could not start: {e:#}") }));
             std::process::exit(1);
         }
     };

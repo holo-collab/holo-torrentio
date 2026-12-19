@@ -74,7 +74,7 @@ pub unsafe extern "C" fn holo_torrentio_start(config: *const c_char, java_vm: *m
         if let Some(old) = running.take() {
             old.stop();
         }
-        let (service, line) = Service::start(PathBuf::from(data)).map_err(|e| format!("The add-on could not start: {e}"))?;
+        let (service, line) = Service::start(PathBuf::from(data)).map_err(|e| format!("The add-on could not start: {e:#}"))?;
         *running = Some(service);
         serde_json::to_string(&line).map_err(|e| e.to_string())
     }));

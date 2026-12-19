@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "holo-torrentio-catalog"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1317,7 +1317,7 @@ dependencies = [
 
 [[package]]
 name = "holo-torrentio-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "librqbit",
@@ -1325,11 +1325,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
 name = "holo-torrentio-service"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2115,11 +2116,11 @@ dependencies = [
 [[package]]
 name = "librqbit-dualstack-sockets"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7189f1ff66ca75055137a38b062ba7df9691d071b7172e5090997c62eb4b4de"
 dependencies = [
+ "anyhow",
  "axum",
  "backon",
+ "bstr",
  "futures",
  "libc",
  "network-interface",
@@ -2127,6 +2128,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

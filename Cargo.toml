@@ -1,7 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["engine", "service", "catalog", "vendor/librqbit"]
+members = ["engine", "service", "catalog", "vendor/librqbit", "vendor/librqbit-dualstack-sockets"]
 default-members = ["engine", "service", "catalog"]
+
+[patch.crates-io]
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
 
 [profile.release]
 lto = true
@@ -17,6 +20,16 @@ opt-level = 2
 [profile.dev.package.librqbit]
 opt-level = 2
 
-# librqbit 9.1.0 is carried in vendor/librqbit (engine/Cargo.toml points at it directly), with one local
-# change: a peer that has shown it is quick takes over the first pieces a player waits on from a slow
-# peer (vendor/librqbit/src/piece_tracker.rs, "Local change").
+[profile.dev.package.librqbit-dualstack-sockets]
+opt-level = 2
+
+# librqbit 9.1.0 is carried in vendor/librqbit (engine/Cargo.toml points at it directly), with local
+# changes:
+# 1. a peer that has shown it is quick takes over the first pieces a player waits on from a slow
+#    peer (vendor/librqbit/src/piece_tracker.rs, "Local change").
+# 2. retry_failed_peers on network changes (vendor/librqbit/src/torrent_state/live/mod.rs).
+# 3. propagate IPv4 fallback from dual-stack [::] listener to Session::ipv4_only (vendor/librqbit/src/session.rs).
+#
+# librqbit-dualstack-sockets 0.7.0 is carried in vendor/librqbit-dualstack-sockets and patched via
+# [patch.crates-io] so TCP/uTP listeners, DHT, and UDP trackers fall back from dual-stack [::] to
+# IPv4 0.0.0.0 on systems/sandboxes where IPv6 or dual-stack sockets are unavailable.

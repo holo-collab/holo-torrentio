@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashSet,
-    net::{Ipv6Addr, SocketAddr, ToSocketAddrs},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,6 +22,7 @@ use librqbit::{
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncSeek};
+use tokio_util::sync::CancellationToken;
 
 mod safe_names;
 
@@ -146,9 +147,121 @@ fn limit(bps: u32) -> Option<NonZeroU32> {
     NonZeroU32::new(bps)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartPlan {
+    ipv4_only: bool,
+    listen_port: Option<u16>,
+    dht: bool,
+    dht_port: Option<u16>,
+}
+
+fn start_plans(cfg: &Config) -> Vec<StartPlan> {
+    let mut plans = vec![StartPlan {
+        ipv4_only: false,
+        listen_port: Some(cfg.port),
+        dht: cfg.dht,
+        dht_port: None,
+    }];
+    // If the requested listen port or the port persisted in dht.json is already in use,
+    // retry dual-stack with fresh ephemeral ports before giving up IPv6.
+    if cfg.dht || cfg.port != 0 {
+        plans.push(StartPlan {
+            ipv4_only: false,
+            listen_port: Some(0),
+            dht: cfg.dht,
+            dht_port: cfg.dht.then_some(0),
+        });
+    }
+    // Explicit IPv4-only listener + DHT (covers hosts/sandboxes where [::] dual-stack fails).
+    plans.push(StartPlan {
+        ipv4_only: true,
+        listen_port: Some(0),
+        dht: cfg.dht,
+        dht_port: cfg.dht.then_some(0),
+    });
+    // Outbound-only without an inbound listener (covers firewalls/sandboxes blocking bind/listen).
+    plans.push(StartPlan {
+        ipv4_only: true,
+        listen_port: None,
+        dht: cfg.dht,
+        dht_port: cfg.dht.then_some(0),
+    });
+    // Last resort when DHT UDP bind is also blocked: outbound-only via trackers.
+    if cfg.dht {
+        plans.push(StartPlan {
+            ipv4_only: true,
+            listen_port: None,
+            dht: false,
+            dht_port: None,
+        });
+    }
+    plans
+}
+
+fn is_socket_startup_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let msg = cause.to_string();
+        msg.contains("error starting listeners")
+            || msg.contains("error initializing persistent DHT")
+            || msg.contains("error initializing DHT")
+    })
+}
+
+fn build_session_opts(cfg: &Config, plan: StartPlan, peer_limit: usize, token: CancellationToken) -> SessionOptions {
+    let listen = plan.listen_port.map(|port| {
+        let listen_addr: SocketAddr = if plan.ipv4_only {
+            (Ipv4Addr::UNSPECIFIED, port).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, port).into()
+        };
+        ListenerOptions {
+            mode: ListenerMode::TcpAndUtp,
+            listen_addr,
+            ipv4_only: plan.ipv4_only,
+            ..Default::default()
+        }
+    });
+    SessionOptions {
+        dht: plan.dht.then(|| DhtSessionConfig {
+            // Its own default lives under the home folder, which Android apps don't have
+            persistence: Some(DhtPersistenceConfig {
+                config_filename: Some(cfg.state_dir.join("dht.json")),
+                ..Default::default()
+            }),
+            port: plan.dht_port,
+            ..Default::default()
+        }),
+        persistence: Some(SessionPersistenceConfig::Json { folder: Some(cfg.state_dir.clone()) }),
+        fastresume: true,
+        disable_trackers: !cfg.trackers,
+        // It announces on every local network on purpose, past any VPN: never wanted on a phone
+        disable_local_service_discovery: true,
+        listen,
+        ipv4_only: plan.ipv4_only,
+        cancellation_token: Some(token),
+        // A tracker's list holds many addresses that never answer; each one holds a place until
+        // its connect gives up. With the library's defaults (128 places, 10 s) the sharers that
+        // do answer queue behind them for ten seconds.
+        peer_limit: Some(peer_limit),
+        connect: Some(ConnectionOptions {
+            peer_opts: Some(PeerConnectionOptions { connect_timeout: Some(CONNECT_TIMEOUT), ..Default::default() }),
+            ..Default::default()
+        }),
+        ratelimits: LimitsConfig { upload_bps: limit(cfg.up_limit), download_bps: limit(cfg.down_limit) },
+        // Android refuses some characters torrent names often have
+        default_storage_factory: Some(safe_names::SafeStorageFactory { root: cfg.folder.clone(), by_hash: cfg.hash_folders }.boxed()),
+        ..Default::default()
+    }
+}
+
 impl Engine {
     /// Starts the engine and brings back the torrents it had. Blocking.
     pub fn start(cfg: Config) -> anyhow::Result<Engine> {
+        let plans = start_plans(&cfg);
+        Self::start_with_plans(cfg, &plans)
+    }
+
+    fn start_with_plans(cfg: Config, plans: &[StartPlan]) -> anyhow::Result<Engine> {
         std::fs::create_dir_all(&cfg.folder).with_context(|| format!("can't create {}", cfg.folder.display()))?;
         std::fs::create_dir_all(&cfg.state_dir)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -156,45 +269,37 @@ impl Engine {
             .thread_name("torrent")
             .enable_all()
             .build()?;
-        let opts = SessionOptions {
-            dht: cfg.dht.then(|| DhtSessionConfig {
-                // Its own default lives under the home folder, which Android apps don't have
-                persistence: Some(DhtPersistenceConfig {
-                    config_filename: Some(cfg.state_dir.join("dht.json")),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            persistence: Some(SessionPersistenceConfig::Json { folder: Some(cfg.state_dir.clone()) }),
-            fastresume: true,
-            disable_trackers: !cfg.trackers,
-            // It announces on every local network on purpose, past any VPN: never wanted on a phone
-            disable_local_service_discovery: true,
-            listen: Some(ListenerOptions {
-                mode: ListenerMode::TcpAndUtp,
-                listen_addr: (Ipv6Addr::UNSPECIFIED, cfg.port).into(),
-                ..Default::default()
-            }),
-            // A tracker's list holds many addresses that never answer; each one holds a place until
-            // its connect gives up. With the library's defaults (128 places, 10 s) the sharers that
-            // do answer queue behind them for ten seconds.
-            peer_limit: Some(connection_tries(open_file_limit(), cfg!(target_os = "android"))),
-            connect: Some(ConnectionOptions {
-                peer_opts: Some(PeerConnectionOptions { connect_timeout: Some(CONNECT_TIMEOUT), ..Default::default() }),
-                ..Default::default()
-            }),
-            ratelimits: LimitsConfig { upload_bps: limit(cfg.up_limit), download_bps: limit(cfg.down_limit) },
-            // Android refuses some characters torrent names often have
-            default_storage_factory: Some(safe_names::SafeStorageFactory { root: cfg.folder.clone(), by_hash: cfg.hash_folders }.boxed()),
-            ..Default::default()
-        };
-        let session = rt.block_on(Session::new_with_opts(cfg.folder.clone(), opts))?;
-        Ok(Engine { rt, session, folder: cfg.folder, hash_folders: cfg.hash_folders })
+        let peer_limit = connection_tries(open_file_limit(), cfg!(target_os = "android"));
+        let mut last_err: Option<anyhow::Error> = None;
+        for (idx, &plan) in plans.iter().enumerate() {
+            let token = CancellationToken::new();
+            let opts = build_session_opts(&cfg, plan, peer_limit, token.clone());
+            match rt.block_on(Session::new_with_opts(cfg.folder.clone(), opts)) {
+                Ok(session) => {
+                    return Ok(Engine { rt, session, folder: cfg.folder, hash_folders: cfg.hash_folders });
+                }
+                Err(e) => {
+                    // Cancel any background socket tasks spawned before the later startup step failed.
+                    token.cancel();
+                    let can_retry = idx + 1 < plans.len() && is_socket_startup_error(&e);
+                    if !can_retry {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no engine startup plans")))
+    }
+
+    /// The address people can reach this engine on, once listening.
+    pub fn listen_addr(&self) -> Option<SocketAddr> {
+        self.session.listen_addr().filter(|a| a.port() != 0)
     }
 
     /// The port people can reach this engine on, once listening.
     pub fn listen_port(&self) -> Option<u16> {
-        self.session.listen_addr().map(|a| a.port()).filter(|p| *p != 0)
+        self.listen_addr().map(|a| a.port())
     }
 
     fn add(&self, what: AddTorrent<'_>, opts: AddTorrentOptions) -> anyhow::Result<Added> {
@@ -496,5 +601,137 @@ mod tests {
                 assert!((PEER_LIMIT_FLOOR..=if android { PEER_LIMIT_ANDROID } else { PEER_LIMIT }).contains(&n), "{limit} {android} {n}");
             }
         }
+    }
+
+    #[test]
+    fn start_plans_escalate_from_dualstack_to_ipv4_and_outbound_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::new(tmp.path().join("f"), tmp.path().join("s"));
+        let plans = start_plans(&cfg);
+        assert_eq!(
+            plans,
+            vec![
+                StartPlan { ipv4_only: false, listen_port: Some(0), dht: true, dht_port: None },
+                StartPlan { ipv4_only: false, listen_port: Some(0), dht: true, dht_port: Some(0) },
+                StartPlan { ipv4_only: true, listen_port: Some(0), dht: true, dht_port: Some(0) },
+                StartPlan { ipv4_only: true, listen_port: None, dht: true, dht_port: Some(0) },
+                StartPlan { ipv4_only: true, listen_port: None, dht: false, dht_port: None },
+            ]
+        );
+
+        let mut no_dht = cfg.clone();
+        no_dht.dht = false;
+        assert_eq!(
+            start_plans(&no_dht),
+            vec![
+                StartPlan { ipv4_only: false, listen_port: Some(0), dht: false, dht_port: None },
+                StartPlan { ipv4_only: true, listen_port: Some(0), dht: false, dht_port: None },
+                StartPlan { ipv4_only: true, listen_port: None, dht: false, dht_port: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn socket_startup_error_classifier_skips_disk_errors() {
+        let listen_err = anyhow::anyhow!("EAFNOSUPPORT").context("error starting listeners");
+        let dht_err = anyhow::anyhow!("EADDRINUSE").context("error initializing persistent DHT");
+        let disk_err = anyhow::anyhow!("permission denied").context("error initializing JsonSessionPersistenceStore");
+        assert!(is_socket_startup_error(&listen_err));
+        assert!(is_socket_startup_error(&dht_err));
+        assert!(!is_socket_startup_error(&disk_err));
+    }
+
+    #[test]
+    fn engine_recovers_when_requested_port_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let occupied = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        // Also occupy the IPv6 socket on the same port if dual-stack isn't already blocking it.
+        let _occupied_v6 = std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, busy_port)).ok();
+
+        let mut cfg = Config::new(tmp.path().join("f"), tmp.path().join("s"));
+        cfg.port = busy_port;
+        cfg.dht = false;
+        cfg.trackers = false;
+        let engine = Engine::start(cfg).expect("engine should fall back to an ephemeral port");
+        let got = engine.listen_port().expect("engine should be listening on a free port");
+        assert_ne!(got, busy_port);
+        engine.stop();
+    }
+
+    #[test]
+    fn engine_recovers_when_stored_dht_port_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let occupied = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let _occupied_v6 = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, busy_port)).ok();
+
+        // Seed a minimal dht.json pointing at the occupied UDP port (as a previous run would leave).
+        let id = "0000000000000000000000000000000000000001";
+        let dht_json = format!(r#"{{"addr":"[::]:{busy_port}","table":{{"id":"{id}","buckets":[]}}}}"#);
+        std::fs::write(state.join("dht.json"), dht_json).unwrap();
+
+        let mut cfg = Config::new(tmp.path().join("f"), state);
+        cfg.dht = true;
+        cfg.trackers = false;
+        let engine = Engine::start(cfg).expect("engine should recover with an ephemeral DHT port");
+        assert!(engine.listen_port().is_some());
+        engine.stop();
+    }
+
+    #[test]
+    fn outbound_only_engine_downloads_from_ipv4_only_seeder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let share = tmp.path().join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let payload: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let file = share.join("clip.bin");
+        std::fs::write(&file, &payload).unwrap();
+
+        let mut seed_cfg = Config::new(share.clone(), tmp.path().join("seed-state"));
+        seed_cfg.dht = false;
+        seed_cfg.trackers = false;
+        let seeder = Engine::start_with_plans(
+            seed_cfg,
+            &[StartPlan { ipv4_only: true, listen_port: Some(0), dht: false, dht_port: None }],
+        )
+        .expect("ipv4-only seeder starts");
+        let seed_addr = seeder.listen_addr().expect("seeder listens");
+        assert!(seed_addr.is_ipv4(), "expected IPv4 listener, got {seed_addr}");
+        let torrent = create_torrent_for(&file).unwrap();
+        let seed_added = seeder.add_bytes(&torrent).unwrap();
+        let seed_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < seed_deadline {
+            if seeder.stats().into_iter().any(|s| s.id == seed_added.id && s.finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let down = tmp.path().join("down");
+        let mut down_cfg = Config::new(down.clone(), tmp.path().join("down-state"));
+        down_cfg.dht = false;
+        down_cfg.trackers = false;
+        let receiver = Engine::start_with_plans(
+            down_cfg,
+            &[StartPlan { ipv4_only: true, listen_port: None, dht: false, dht_port: None }],
+        )
+        .expect("outbound-only receiver starts");
+        assert!(receiver.listen_addr().is_none(), "outbound-only engine should have no listener");
+
+        let added = receiver.add_bytes_with_peer(&torrent, ("127.0.0.1", seed_addr.port())).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if receiver.stats().into_iter().any(|s| s.id == added.id && s.finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let got = std::fs::read(down.join("clip.bin")).expect("downloaded file exists");
+        assert_eq!(got, payload);
+        receiver.stop();
+        seeder.stop();
     }
 }

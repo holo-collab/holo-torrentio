@@ -595,6 +595,12 @@ impl Session {
                 None => None,
             };
 
+            let requested_dualstack_v6 = !opts.ipv4_only
+                && opts
+                    .listen
+                    .as_ref()
+                    .is_some_and(|l| !l.ipv4_only && l.listen_addr.is_ipv6() && l.listen_addr.ip().is_unspecified());
+
             let listen_result = if let Some(listen_opts) = opts.listen.take() {
                 Some(
                     listen_opts
@@ -609,6 +615,12 @@ impl Session {
             } else {
                 None
             };
+
+            // Local change (Holo Manga): if a dual-stack [::] listener fell back to IPv4 0.0.0.0,
+            // run DHT and peer dialing in IPv4-only mode so unreachable IPv6 peers do not waste slots.
+            if requested_dualstack_v6 && listen_result.as_ref().is_some_and(|l| l.addr.is_ipv4()) {
+                opts.ipv4_only = true;
+            }
 
             let dht = if let Some(dht_config) = opts.dht.take() {
                 let dht = if let Some(persistence_config) = dht_config.persistence {
